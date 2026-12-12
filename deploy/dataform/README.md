@@ -30,7 +30,8 @@ the log rollup.
 | `stg_run_window` | incremental | | | |
 | `stg_logs_run_window` | incremental | | | |
 | `stg_spans_dedup` | incremental | `stg_run_window`, `v_gen_ai_spans` | `DATE(start_time)` | `service_name`, `trace_id` |
-| `m_gen_ai_model_costs_hourly` | incremental | `stg_run_window`, `v_gen_ai_model_costs` | `DATE(usage_hour)` | `service_name`, `model` |
+| `dim_gen_ai_model_pricing` | table | | | |
+| `m_gen_ai_model_costs_hourly` | incremental | `stg_run_window`, `v_gen_ai_model_costs`, `dim_gen_ai_model_pricing` | `DATE(usage_hour)` | `service_name`, `model` |
 | `m_mcp_tool_usage_hourly` | incremental | `stg_run_window`, `v_mcp_tool_usage` | `DATE(usage_hour)` | `service_name`, `mcp_method_name` |
 | `m_gen_ai_sessions_daily` | incremental | `stg_run_window`, `v_gen_ai_sessions` | `session_start_date` | `service_name`, `agent_name` |
 | `m_gen_ai_agent_trajectory` | incremental | `stg_run_window`, `stg_spans_dedup` | `DATE(start_time)` | `service_name`, `trace_id` |
@@ -39,10 +40,14 @@ the log rollup.
 | `assert_no_unhandled_cycles` | assertion | `stg_run_window`, `stg_spans_dedup`, `m_gen_ai_agent_trajectory` | | |
 
 Every mart has the columns of its view, in the view's order, so a dashboard
-query can read either. The one exception is `status_message` of the trajectory
+query can read either. `m_gen_ai_model_costs_hourly` appends four FinOps USD
+cost columns (`estimated_input_cost_usd`, `estimated_cached_input_cost_usd`,
+`estimated_output_cost_usd`, `estimated_total_cost_usd`) joined from
+`dim_gen_ai_model_pricing` (see [Model pricing and USD FinOps](#model-pricing-and-usd-finops)).
+The one column left out is `status_message` of the trajectory
 (see [Access and column-level security](#access-and-column-level-security)).
 The definitions are in `definitions/`: `sources/` (the declarations),
-`staging/`, `marts/` and `assertions/`.
+`staging/`, `dimensions/`, `marts/` and `assertions/`.
 
 `stg_spans_dedup` holds one canonical row per GenAI span (the typed columns
 only, never the attribute, event or link bags). The trajectory mart reads it
@@ -266,15 +271,71 @@ spans a previous run has seen. The sessions mart is the view's result for a
 UTC date and adds no pre-aggregation of its own, so a session that spans
 midnight has one row per date, as in the view.
 
+## Model pricing and USD FinOps
+
+`dim_gen_ai_model_pricing` (`definitions/dimensions/dim_gen_ai_model_pricing.sqlx`,
+`type: "table"`, tag `otel_marts`) is an operator-overridable lookup table of
+USD rates per 1,000,000 tokens. It ships illustrative placeholder rows
+(`example-large-model`, `example-small-model`, `example-exclusive-input-model`)
+so the package never bakes in vendor list prices. Edit the `UNION ALL` rows in
+`dim_gen_ai_model_pricing.sqlx` with your deployment's model names and
+negotiated rates, or replace the action with a `declaration` pointing at an
+externally managed billing table.
+
+| Column | Type | Meaning |
+|:---|:---|:---|
+| `model` | `STRING` | Model identifier matched case-insensitively after `TRIM` against `v_gen_ai_model_costs.model` |
+| `effective_from` | `DATE` | UTC date from which the rate row applies; `m_gen_ai_model_costs_hourly` joins the latest row with `effective_from <= DATE(usage_hour)` so price revisions preserve historical spend |
+| `input_usd_per_1m_tokens` | `NUMERIC` | USD per 1,000,000 uncached input tokens (`>= 0`) |
+| `cached_input_usd_per_1m_tokens` | `NUMERIC` | USD per 1,000,000 cache-read input tokens (`>= 0`) |
+| `output_usd_per_1m_tokens` | `NUMERIC` | USD per 1,000,000 output tokens (`>= 0`; includes `total_reasoning_tokens` under OpenTelemetry GenAI semantic conventions) |
+| `input_tokens_include_cached` | `BOOL` | `TRUE` when `gen_ai.usage.input_tokens` includes `gen_ai.usage.cache_read.input_tokens` (standard OpenTelemetry convention); `FALSE` when an SDK reports uncached input tokens separately from cache-read tokens |
+
+`m_gen_ai_model_costs_hourly` `LEFT JOIN`s `dim_gen_ai_model_pricing` and
+appends four `NUMERIC` columns after the view columns:
+
+- `estimated_input_cost_usd`: uncached input tokens multiplied by
+  `input_usd_per_1m_tokens / 1000000`. When `input_tokens_include_cached` is
+  `TRUE` (or `NULL`), uncached input tokens are
+  `GREATEST(COALESCE(total_input_tokens, 0) - GREATEST(COALESCE(total_cache_read_input_tokens, 0), 0), 0)`
+  so cache-read tokens are never double-billed and malformed or `NULL` token
+  counts cannot yield negative spend or poison a priced row; when `FALSE`,
+  uncached input tokens are `GREATEST(COALESCE(total_input_tokens, 0), 0)`.
+- `estimated_cached_input_cost_usd`:
+  `GREATEST(COALESCE(total_cache_read_input_tokens, 0), 0)` multiplied by
+  `cached_input_usd_per_1m_tokens / 1000000`.
+- `estimated_output_cost_usd`: `GREATEST(COALESCE(total_output_tokens, 0), 0)`
+  multiplied by `output_usd_per_1m_tokens / 1000000`.
+- `estimated_total_cost_usd`: total estimated USD across uncached input, cached
+  input and output tokens.
+
+**Missing models and fanout safety.** When a model has no matching valid rate
+row (or its earliest `effective_from` is after `DATE(usage_hour)`, or a rate is
+negative or `NULL`), the hourly row is preserved and all four
+`estimated_*_cost_usd` columns are `NULL` rather than coerced to `0`. Both the
+pricing lookup (`(LOWER(TRIM(model)), effective_from)`) and the as-of join
+deduplicate with `QUALIFY ROW_NUMBER() ... = 1`, so duplicate pricing rows
+never multiply hourly cost rows. `total_cache_creation_input_tokens` is kept in
+the mart for inspection; operators with cache-write surcharges can extend the
+pricing table in their repository.
+
+**Upgrading an existing deployment.** Because an incremental run only inserts
+rows, existing deployments upgrading `m_gen_ai_model_costs_hourly` should run
+`dataform run --tags otel_marts --full-refresh` once so BigQuery adds the four
+`estimated_*_cost_usd` columns before incremental runs resume.
+
 ## Parity with the views
 
 For a closed range that is older than the lookback and the ingestion delay, a
-mart equals its view row for row, with two documented exceptions:
+mart equals its view row for row, with three documented exceptions:
 
 - `m_gen_ai_sessions_daily.agent_name` and `.user_id` are `ANY_VALUE` picks of
   the view. They are arbitrary when a session reports more than one value, and
   the view itself can return a different value on two runs.
 - `m_gen_ai_agent_trajectory` has no `status_message`.
+- `m_gen_ai_model_costs_hourly` appends `estimated_input_cost_usd`,
+  `estimated_cached_input_cost_usd`, `estimated_output_cost_usd` and
+  `estimated_total_cost_usd` from `dim_gen_ai_model_pricing`.
 
 Compare a mart with its view over a closed range like this (replace the
 project, datasets and the range):
@@ -282,7 +343,14 @@ project, datasets and the range):
 ```sql
 SELECT COUNT(*) AS rows_only_in_mart
 FROM (
-  SELECT TO_JSON_STRING(m) AS row_json
+  SELECT TO_JSON_STRING(
+    (SELECT AS STRUCT m.* EXCEPT (
+      estimated_input_cost_usd,
+      estimated_cached_input_cost_usd,
+      estimated_output_cost_usd,
+      estimated_total_cost_usd
+    ))
+  ) AS row_json
   FROM `my-project.otel_marts.m_gen_ai_model_costs_hourly` AS m
   WHERE usage_hour >= TIMESTAMP '2026-01-01 00:00:00+00'
     AND usage_hour < TIMESTAMP '2026-01-02 00:00:00+00'

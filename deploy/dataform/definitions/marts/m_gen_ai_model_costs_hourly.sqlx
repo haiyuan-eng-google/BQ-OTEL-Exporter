@@ -4,7 +4,19 @@
  *
  * Hourly model cost mart: v_gen_ai_model_costs materialized into a table that
  * is partitioned by day, clustered by service_name and model, and refreshed
- * incrementally. Same columns as the view, so a dashboard query can read either.
+ * incrementally. Keeps every column of the view in the view's order so a
+ * dashboard query can read either, and appends FinOps estimated USD cost
+ * columns computed by LEFT JOINing dim_gen_ai_model_pricing.
+ *
+ * Pricing: dim_gen_ai_model_pricing supplies operator-maintained USD rates per
+ * 1,000,000 uncached input, cached input and output tokens, versioned by
+ * effective_from <= DATE(usage_hour). When a model has no matching valid rate
+ * row, the hourly row is kept and all estimated_*_cost_usd columns remain NULL
+ * (never silently coerced to 0). When input_tokens_include_cached is TRUE,
+ * cached read tokens are subtracted before billing uncached input (clamped at
+ * zero so malformed spans cannot yield negative spend and cached tokens are
+ * never double-billed); when FALSE, total_input_tokens is billed as uncached.
+ * QUALIFY ROW_NUMBER() prevents duplicate pricing rows from fanning out rows.
  *
  * Refresh: the view computes every row of an hour from the spans of that hour
  * alone (the token-parent window is partitioned by usage_hour), so an
@@ -22,7 +34,7 @@ config {
   type: "incremental",
   tags: ["otel_marts"],
   dependencies: ["stg_run_window"],
-  description: "Hourly GenAI call, token and latency aggregates per model, refreshed incrementally.",
+  description: "Hourly GenAI call, token, latency and estimated USD FinOps cost aggregates per model, refreshed incrementally.",
   bigquery: {
     partitionBy: "DATE(usage_hour)",
     clusterBy: ["service_name", "model"]
@@ -37,6 +49,92 @@ pre_operations {
   ${when(incremental(), `DELETE FROM ${self()} WHERE usage_hour >= window_start`)}
 }
 
+WITH hourly_costs AS (
+  SELECT
+    usage_hour,
+    service_name,
+    gen_ai_agent_name,
+    provider,
+    model,
+    call_count,
+    error_count,
+    total_input_tokens,
+    total_output_tokens,
+    total_cache_read_input_tokens,
+    total_cache_creation_input_tokens,
+    total_reasoning_tokens,
+    p50_duration_ms,
+    p95_duration_ms,
+    p99_duration_ms,
+    typed_error_count,
+    top_error_types
+  FROM ${ref("v_gen_ai_model_costs")}
+  WHERE usage_hour >= window_start
+),
+pricing AS (
+  SELECT
+    LOWER(TRIM(model)) AS model_key,
+    effective_from,
+    input_usd_per_1m_tokens,
+    cached_input_usd_per_1m_tokens,
+    output_usd_per_1m_tokens,
+    input_tokens_include_cached
+  FROM ${ref("dim_gen_ai_model_pricing")}
+  WHERE model IS NOT NULL
+    AND TRIM(model) != ''
+    AND effective_from IS NOT NULL
+    AND input_usd_per_1m_tokens >= NUMERIC '0'
+    AND cached_input_usd_per_1m_tokens >= NUMERIC '0'
+    AND output_usd_per_1m_tokens >= NUMERIC '0'
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY LOWER(TRIM(model)), effective_from
+    ORDER BY input_usd_per_1m_tokens DESC, cached_input_usd_per_1m_tokens DESC, output_usd_per_1m_tokens DESC, COALESCE(input_tokens_include_cached, TRUE) DESC
+  ) = 1
+),
+priced_costs AS (
+  SELECT
+    c.usage_hour,
+    c.service_name,
+    c.gen_ai_agent_name,
+    c.provider,
+    c.model,
+    c.call_count,
+    c.error_count,
+    c.total_input_tokens,
+    c.total_output_tokens,
+    c.total_cache_read_input_tokens,
+    c.total_cache_creation_input_tokens,
+    c.total_reasoning_tokens,
+    c.p50_duration_ms,
+    c.p95_duration_ms,
+    c.p99_duration_ms,
+    c.typed_error_count,
+    c.top_error_types,
+    CASE
+      WHEN p.model_key IS NULL THEN NULL
+      WHEN COALESCE(p.input_tokens_include_cached, TRUE) THEN GREATEST(COALESCE(c.total_input_tokens, 0) - GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0), 0)
+      ELSE GREATEST(COALESCE(c.total_input_tokens, 0), 0)
+    END AS uncached_input_tokens,
+    CASE
+      WHEN p.model_key IS NULL THEN NULL
+      ELSE GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0)
+    END AS cached_input_tokens,
+    CASE
+      WHEN p.model_key IS NULL THEN NULL
+      ELSE GREATEST(COALESCE(c.total_output_tokens, 0), 0)
+    END AS billable_output_tokens,
+    p.input_usd_per_1m_tokens,
+    p.cached_input_usd_per_1m_tokens,
+    p.output_usd_per_1m_tokens
+  FROM hourly_costs AS c
+  LEFT JOIN pricing AS p
+    ON LOWER(TRIM(c.model)) = p.model_key
+    AND p.effective_from <= DATE(c.usage_hour)
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY c.usage_hour, c.service_name, c.gen_ai_agent_name, c.provider, c.model
+    ORDER BY p.effective_from DESC
+  ) = 1
+)
 SELECT
   usage_hour,
   service_name,
@@ -54,9 +152,17 @@ SELECT
   p95_duration_ms,
   p99_duration_ms,
   typed_error_count,
-  top_error_types
-FROM ${ref("v_gen_ai_model_costs")}
-WHERE usage_hour >= window_start
+  top_error_types,
+  SAFE_DIVIDE(CAST(uncached_input_tokens AS NUMERIC) * input_usd_per_1m_tokens, NUMERIC '1000000') AS estimated_input_cost_usd,
+  SAFE_DIVIDE(CAST(cached_input_tokens AS NUMERIC) * cached_input_usd_per_1m_tokens, NUMERIC '1000000') AS estimated_cached_input_cost_usd,
+  SAFE_DIVIDE(CAST(billable_output_tokens AS NUMERIC) * output_usd_per_1m_tokens, NUMERIC '1000000') AS estimated_output_cost_usd,
+  SAFE_DIVIDE(
+    CAST(uncached_input_tokens AS NUMERIC) * input_usd_per_1m_tokens
+      + CAST(cached_input_tokens AS NUMERIC) * cached_input_usd_per_1m_tokens
+      + CAST(billable_output_tokens AS NUMERIC) * output_usd_per_1m_tokens,
+    NUMERIC '1000000'
+  ) AS estimated_total_cost_usd
+FROM priced_costs
 
 post_operations {
   ${when(incremental(), `COMMIT TRANSACTION`)}

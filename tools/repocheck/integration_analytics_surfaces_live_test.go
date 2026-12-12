@@ -1247,9 +1247,10 @@ func unquoteJSTemplate(s string) string {
 
 func compileActionScript(t *testing.T, act dataformAction, byName map[string]dataformAction, incremental bool) string {
 	t.Helper()
+	isInc := incremental && act.actionType == "incremental"
 	var stmts []string
 	appendNonEmpty := func(raw string) {
-		rendered := strings.TrimSpace(renderDataformTemplate(t, raw, act, byName, incremental, ""))
+		rendered := strings.TrimSpace(renderDataformTemplate(t, raw, act, byName, isInc, ""))
 		trimmed := strings.TrimRight(rendered, " \t\r\n;")
 		if isEmptyOrCommentOnlySQL(trimmed) {
 			return
@@ -1260,9 +1261,9 @@ func compileActionScript(t *testing.T, act dataformAction, byName map[string]dat
 		appendNonEmpty(pre)
 	}
 
-	mainSQL := strings.TrimRight(strings.TrimSpace(renderDataformTemplate(t, act.mainQuery, act, byName, incremental, "")), " \t\r\n;")
+	mainSQL := strings.TrimRight(strings.TrimSpace(renderDataformTemplate(t, act.mainQuery, act, byName, isInc, "")), " \t\r\n;")
 	selfFQN := fmt.Sprintf("`%s.%s.%s`", act.database, act.schema, act.name)
-	if !incremental {
+	if !isInc {
 		var hdr strings.Builder
 		hdr.WriteString("CREATE OR REPLACE TABLE ")
 		hdr.WriteString(selfFQN)
@@ -1316,7 +1317,7 @@ func isEmptyOrCommentOnlySQL(sql string) bool {
 func (e *analyticsLiveEnv) runDataformModelsPass(ctx context.Context, t *testing.T, ordered []dataformAction, byName map[string]dataformAction, incremental bool) {
 	t.Helper()
 	for _, act := range ordered {
-		if act.actionType != "incremental" || act.disabled {
+		if (act.actionType != "incremental" && act.actionType != "table") || act.disabled {
 			continue
 		}
 		script := compileActionScript(t, act, byName, incremental)
@@ -1402,6 +1403,7 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	}
 	for _, mart := range []string{
 		"stg_spans_dedup",
+		"dim_gen_ai_model_pricing",
 		"m_gen_ai_model_costs_hourly",
 		"m_gen_ai_sessions_daily",
 		"m_mcp_tool_usage_hourly",
@@ -1413,6 +1415,21 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 		if cnt < 1 {
 			t.Fatalf("mart %s COUNT(*) = %d, want >= 1", mart, cnt)
 		}
+	}
+	pricingRows, _ := e.mustQueryRows(ctx, t, "count dim_gen_ai_model_pricing",
+		fmt.Sprintf("SELECT COUNT(*) FROM `%s.%s.dim_gen_ai_model_pricing`", e.project, e.martDataset))
+	pricingCnt, _ := pricingRows[0][0].(int64)
+	if pricingCnt < 3 {
+		t.Fatalf("dim_gen_ai_model_pricing COUNT(*) = %d, want >= 3", pricingCnt)
+	}
+	costUSDCheck, _ := e.mustQueryRows(ctx, t, "m_gen_ai_model_costs_hourly USD columns check",
+		fmt.Sprintf("SELECT COUNT(*), COUNTIF(estimated_input_cost_usd IS NOT NULL OR estimated_cached_input_cost_usd IS NOT NULL OR estimated_output_cost_usd IS NOT NULL OR estimated_total_cost_usd IS NOT NULL) FROM `%s.%s.m_gen_ai_model_costs_hourly` AS c WHERE NOT EXISTS (SELECT 1 FROM `%s.%s.dim_gen_ai_model_pricing` AS p WHERE LOWER(TRIM(p.model)) = LOWER(TRIM(c.model)))",
+			e.project, e.martDataset, e.project, e.martDataset))
+	if totalUnpriced, _ := costUSDCheck[0][0].(int64); totalUnpriced < 1 {
+		t.Fatalf("m_gen_ai_model_costs_hourly unpriced live row count = %d, want >= 1", totalUnpriced)
+	}
+	if nonNullUnpriced, _ := costUSDCheck[0][1].(int64); nonNullUnpriced != 0 {
+		t.Fatalf("m_gen_ai_model_costs_hourly has %d unpriced row(s) with non-NULL estimated_*_cost_usd, want 0", nonNullUnpriced)
 	}
 
 	trajCheck, _ := e.mustQueryRows(ctx, t, "trajectory token integrity check",
@@ -1439,6 +1456,9 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	}
 
 	incCounts1 := e.captureMartSnapshot(ctx, t)
+	if incCounts1["dim_gen_ai_model_pricing"] != pricingCnt {
+		t.Fatalf("dim_gen_ai_model_pricing COUNT(*) changed across incremental pass: full=%d, inc1=%d", pricingCnt, incCounts1["dim_gen_ai_model_pricing"])
+	}
 	if incCounts1["m_gen_ai_agent_trajectory"] <= trajCheck[0][0].(int64) {
 		t.Fatalf("expected trajectory rows > %d after batch2 incremental pass, got %d", trajCheck[0][0].(int64), incCounts1["m_gen_ai_agent_trajectory"])
 	}
@@ -1446,7 +1466,7 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 	martComparableSelect := func(dataset, table, kind string) string {
 		fqn := fmt.Sprintf("`%s.%s.%s`", e.project, dataset, table)
 		switch kind {
-		case "stg_spans_dedup":
+		case "stg_spans_dedup", "dim_gen_ai_model_pricing":
 			return "SELECT * FROM " + fqn
 		case "m_gen_ai_sessions_daily":
 			// user_id and agent_name use ANY_VALUE in v_gen_ai_sessions.
@@ -1463,6 +1483,7 @@ func (e *analyticsLiveEnv) verifyDataformDAGAndAssertions(ctx context.Context, t
 
 	incMarts := []string{
 		"stg_spans_dedup",
+		"dim_gen_ai_model_pricing",
 		"m_gen_ai_model_costs_hourly",
 		"m_gen_ai_sessions_daily",
 		"m_mcp_tool_usage_hourly",
@@ -1505,6 +1526,7 @@ func (e *analyticsLiveEnv) captureMartSnapshot(ctx context.Context, t *testing.T
 	out := map[string]int64{}
 	for _, mart := range []string{
 		"stg_spans_dedup",
+		"dim_gen_ai_model_pricing",
 		"m_gen_ai_model_costs_hourly",
 		"m_gen_ai_sessions_daily",
 		"m_mcp_tool_usage_hourly",

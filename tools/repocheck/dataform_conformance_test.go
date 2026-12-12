@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"path"
 	"reflect"
 	"regexp"
@@ -61,6 +62,8 @@ const (
 	dfxLogToggleExpr = dfxVarExpr + `enable_log_volume_rollup !== "true"`
 	dfxLogsTableExpr = dfxVarExpr + `otel_logs_table || "otel_logs"`
 	dfxStaging       = "stg_spans_dedup"
+	dfxModelPricing  = "dim_gen_ai_model_pricing"
+	dfxModelCosts    = "m_gen_ai_model_costs_hourly"
 	dfxTraj          = "m_gen_ai_agent_trajectory"
 	dfxTrajView      = "v_gen_ai_agent_trajectory"
 	dfxSpansView     = "v_gen_ai_spans"
@@ -140,7 +143,7 @@ var dfxProtected = []string{"status_message", "object_refs", "attributes", "reso
 type dfxActionPlan struct {
 	file        string   // under definitions/
 	name        string   // the name of the action
-	typ         string   // declaration, incremental or assertion
+	typ         string   // declaration, table, incremental or assertion
 	reads       []string // the actions it reads through ref()
 	deps        []string // the dependencies its config declares
 	partitionBy string
@@ -193,8 +196,11 @@ var dfxPlan = []dfxActionPlan{
 		partitionBy: "DATE(start_time)", clusterBy: []string{"service_name", "trace_id"}, prune: "START_TIME >= WINDOW_START",
 	},
 	{
-		file: "marts/m_gen_ai_model_costs_hourly.sqlx", name: "m_gen_ai_model_costs_hourly", typ: "incremental",
-		reads: []string{dfxRunWindow, "v_gen_ai_model_costs"}, deps: []string{dfxRunWindow},
+		file: "dimensions/dim_gen_ai_model_pricing.sqlx", name: dfxModelPricing, typ: "table",
+	},
+	{
+		file: "marts/m_gen_ai_model_costs_hourly.sqlx", name: dfxModelCosts, typ: "incremental",
+		reads: []string{dfxRunWindow, "v_gen_ai_model_costs", dfxModelPricing}, deps: []string{dfxRunWindow},
 		partitionBy: "DATE(usage_hour)", clusterBy: []string{"service_name", "model"},
 		view: "v_gen_ai_model_costs", prune: "USAGE_HOUR >= WINDOW_START",
 	},
@@ -985,7 +991,7 @@ func dfxBuildConfig(obj map[string]any) (dfxConfig, []string) {
 	}
 	allowed, known := dfxConfigKeys[typ]
 	if !known {
-		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, incremental, assertion)", typ)}
+		return cfg, []string{fmt.Sprintf("the config type %q is not one the package uses (declaration, table, incremental, assertion)", typ)}
 	}
 	for _, key := range dashSortedKeys(obj) {
 		if !slices.Contains(allowed, key) {
@@ -2049,6 +2055,34 @@ func dfxValidateRefresh(files dashFileSet) []string {
 			p.addf("%s: an incremental run: %v", a.name, err)
 			continue
 		}
+		if e.typ == "table" {
+			full, err := dfxRender(a, false)
+			if err != nil {
+				p.addf("%s: a full refresh: %v", a.name, err)
+				continue
+			}
+			if len(inc.pre) != 0 || len(full.pre) != 0 {
+				p.addf("%s: a table action has no pre_operations, got %v", a.name, dfxKinds(inc.pre))
+			}
+			if len(inc.post) != 0 || len(full.post) != 0 {
+				p.addf("%s: a table action has no post_operations, got %v", a.name, dfxKinds(inc.post))
+			}
+			if inc.body != full.body {
+				p.addf("%s: incremental and full-refresh bodies differ", a.name)
+			}
+			if toks, err := dashTokenize(inc.body); err == nil {
+				joined := dashJoin(toks)
+				if strings.Contains(joined, "CURRENT_TIMESTAMP") {
+					p.addf("%s: static dimension table must not call CURRENT_TIMESTAMP()", a.name)
+				}
+				for _, w := range []string{dfxRunWindow, dfxLogsRunWindow} {
+					if strings.Contains(joined, "ref."+w) {
+						p.addf("%s: static dimension table must not read %s", a.name, w)
+					}
+				}
+			}
+			continue
+		}
 		p = append(p, dfxCheckClock(a, inc, lookback, e.runWindow())...)
 		if e.typ != "incremental" {
 			continue
@@ -2160,6 +2194,402 @@ func dfxCheckAggregate(a *dfxAction, e dfxActionPlan, q *dashQuery) []string {
 		}
 	}
 	for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(want, "window_start")}) {
+		p.addf("%s: %s", a.name, msg)
+	}
+	return p
+}
+
+// dfxModelPricingColumns are the columns of dim_gen_ai_model_pricing, in order.
+var dfxModelPricingColumns = []string{
+	"model",
+	"effective_from",
+	"input_usd_per_1m_tokens",
+	"cached_input_usd_per_1m_tokens",
+	"output_usd_per_1m_tokens",
+	"input_tokens_include_cached",
+}
+
+// dfxModelCostUSDColumns are the USD FinOps columns appended to
+// m_gen_ai_model_costs_hourly after the 17 columns of v_gen_ai_model_costs.
+var dfxModelCostUSDColumns = []string{
+	"estimated_input_cost_usd",
+	"estimated_cached_input_cost_usd",
+	"estimated_output_cost_usd",
+	"estimated_total_cost_usd",
+}
+
+// dfxPricingRow is one parsed literal row of dim_gen_ai_model_pricing.
+type dfxPricingRow struct {
+	model                    string
+	effectiveFrom            string
+	inputUSDPer1M            *big.Rat
+	cachedInputUSDPer1M      *big.Rat
+	outputUSDPer1M           *big.Rat
+	inputTokensIncludeCached bool
+}
+
+func dfxUnquoteSQLString(s string) (string, bool) {
+	if len(s) < 2 || s[0] != '\'' || s[len(s)-1] != '\'' {
+		return "", false
+	}
+	return s[1 : len(s)-1], true
+}
+
+// dfxParsePricingStringLiteral parses CAST('...' AS STRING) or '...' into a
+// non-empty string literal.
+func dfxParsePricingStringLiteral(toks []dashTok) (string, error) {
+	if len(toks) == 1 && toks[0].kind == dashString {
+		s, ok := dfxUnquoteSQLString(toks[0].text)
+		if !ok {
+			return "", fmt.Errorf("malformed string literal %q", toks[0].text)
+		}
+		return s, nil
+	}
+	if len(toks) == 6 && toks[0].up == "CAST" && toks[1].is("(") &&
+		toks[2].kind == dashString && toks[3].up == "AS" && toks[4].up == "STRING" && toks[5].is(")") {
+		s, ok := dfxUnquoteSQLString(toks[2].text)
+		if !ok {
+			return "", fmt.Errorf("malformed CAST string literal %q", toks[2].text)
+		}
+		return s, nil
+	}
+	return "", fmt.Errorf("expected STRING literal or CAST('...' AS STRING), got %q", dashJoin(toks))
+}
+
+// dfxParsePricingDateLiteral parses DATE 'YYYY-MM-DD'.
+func dfxParsePricingDateLiteral(toks []dashTok) (string, error) {
+	if len(toks) != 2 || toks[0].up != "DATE" || toks[1].kind != dashString {
+		return "", fmt.Errorf("expected DATE 'YYYY-MM-DD', got %q", dashJoin(toks))
+	}
+	s, ok := dfxUnquoteSQLString(toks[1].text)
+	if !ok {
+		return "", fmt.Errorf("malformed DATE literal %q", toks[1].text)
+	}
+	if _, err := time.Parse("2006-01-02", s); err != nil {
+		return "", fmt.Errorf("invalid DATE %q: %w", s, err)
+	}
+	return s, nil
+}
+
+// dfxParsePricingNumericLiteral parses NUMERIC '<decimal>' into an exact
+// non-negative rational value.
+func dfxParsePricingNumericLiteral(toks []dashTok) (*big.Rat, error) {
+	if len(toks) != 2 || toks[0].up != "NUMERIC" || toks[1].kind != dashString {
+		return nil, fmt.Errorf("expected NUMERIC '<decimal>', got %q", dashJoin(toks))
+	}
+	s, ok := dfxUnquoteSQLString(toks[1].text)
+	if !ok {
+		return nil, fmt.Errorf("malformed NUMERIC literal %q", toks[1].text)
+	}
+	r, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return nil, fmt.Errorf("invalid NUMERIC value %q", s)
+	}
+	if r.Sign() < 0 {
+		return nil, fmt.Errorf("rate %q must be non-negative", s)
+	}
+	return r, nil
+}
+
+// dfxParsePricingBoolLiteral parses TRUE or FALSE.
+func dfxParsePricingBoolLiteral(toks []dashTok) (bool, error) {
+	if len(toks) == 1 && toks[0].up == "TRUE" {
+		return true, nil
+	}
+	if len(toks) == 1 && toks[0].up == "FALSE" {
+		return false, nil
+	}
+	return false, fmt.Errorf("expected TRUE or FALSE, got %q", dashJoin(toks))
+}
+
+// dfxParsePricingRows extracts and validates every literal seed row of
+// dim_gen_ai_model_pricing.sqlx.
+func dfxParsePricingRows(q *dashQuery) ([]dfxPricingRow, []string) {
+	var p dashProblems
+	if len(q.ctes) != 0 {
+		p.addf("%s: expected plain UNION ALL seed SELECTs with no WITH tables", dfxModelPricing)
+	}
+	if len(q.branches) == 0 {
+		p.addf("%s: query has no SELECT branches", dfxModelPricing)
+		return nil, p
+	}
+	var rows []dfxPricingRow
+	seenKeys := map[string]bool{}
+	var hasInclusive, hasExclusive bool
+	for bi, b := range q.branches {
+		for _, clause := range []string{"FROM", "WHERE", "GROUP BY", "HAVING", "QUALIFY", "ORDER BY", "LIMIT"} {
+			if _, ok := b.clauses[clause]; ok {
+				p.addf("%s: branch %d has a %s clause; seed rows must be literal SELECTs", dfxModelPricing, bi+1, clause)
+			}
+		}
+		var cols []string
+		for _, it := range b.items {
+			cols = append(cols, it.name)
+		}
+		if d := dfxDiffColumns(cols, dfxModelPricingColumns); d != "" {
+			p.addf("%s: branch %d columns differ from %v: %s", dfxModelPricing, bi+1, dfxModelPricingColumns, d)
+			continue
+		}
+		for _, msg := range dashCheckBranch(b, dashSource{}) {
+			p.addf("%s: branch %d: %s", dfxModelPricing, bi+1, msg)
+		}
+		model, err := dfxParsePricingStringLiteral(b.items[0].body)
+		if err != nil {
+			p.addf("%s: branch %d model: %v", dfxModelPricing, bi+1, err)
+			continue
+		}
+		normModel := strings.ToLower(strings.TrimSpace(model))
+		if normModel == "" {
+			p.addf("%s: branch %d model is empty", dfxModelPricing, bi+1)
+			continue
+		}
+		eff, err := dfxParsePricingDateLiteral(b.items[1].body)
+		if err != nil {
+			p.addf("%s: branch %d effective_from: %v", dfxModelPricing, bi+1, err)
+			continue
+		}
+		inRate, err := dfxParsePricingNumericLiteral(b.items[2].body)
+		if err != nil {
+			p.addf("%s: branch %d input_usd_per_1m_tokens: %v", dfxModelPricing, bi+1, err)
+			continue
+		}
+		cachedRate, err := dfxParsePricingNumericLiteral(b.items[3].body)
+		if err != nil {
+			p.addf("%s: branch %d cached_input_usd_per_1m_tokens: %v", dfxModelPricing, bi+1, err)
+			continue
+		}
+		outRate, err := dfxParsePricingNumericLiteral(b.items[4].body)
+		if err != nil {
+			p.addf("%s: branch %d output_usd_per_1m_tokens: %v", dfxModelPricing, bi+1, err)
+			continue
+		}
+		incCached, err := dfxParsePricingBoolLiteral(b.items[5].body)
+		if err != nil {
+			p.addf("%s: branch %d input_tokens_include_cached: %v", dfxModelPricing, bi+1, err)
+			continue
+		}
+		key := normModel + "|" + eff
+		if seenKeys[key] {
+			p.addf("%s: duplicate pricing key (%q, %s)", dfxModelPricing, normModel, eff)
+		}
+		seenKeys[key] = true
+		if incCached {
+			hasInclusive = true
+		} else {
+			hasExclusive = true
+		}
+		rows = append(rows, dfxPricingRow{
+			model:                    model,
+			effectiveFrom:            eff,
+			inputUSDPer1M:            inRate,
+			cachedInputUSDPer1M:      cachedRate,
+			outputUSDPer1M:           outRate,
+			inputTokensIncludeCached: incCached,
+		})
+	}
+	if !hasInclusive || !hasExclusive {
+		p.addf("%s: seed table must include both input_tokens_include_cached=TRUE and FALSE example rows", dfxModelPricing)
+	}
+	return rows, p
+}
+
+// dfxCheckModelPricing checks dim_gen_ai_model_pricing.sqlx: exact column
+// contract, non-negative NUMERIC rates, valid DATE effective_from, unique
+// (model, effective_from) keys, and both inclusive/exclusive examples.
+func dfxCheckModelPricing(q *dashQuery) []string {
+	_, probs := dfxParsePricingRows(q)
+	return probs
+}
+
+// dfxCheckModelCosts checks m_gen_ai_model_costs_hourly.sqlx: partition-pruned
+// read from v_gen_ai_model_costs, fail-closed deduplicated pricing lookup,
+// fanout-safe LEFT JOIN with effective_from <= DATE(usage_hour), exact 17 view
+// columns in order plus the 4 USD FinOps columns, non-double-billed uncached
+// input tokens with non-negative clamping, and NULL propagation on unpriced
+// models.
+func dfxCheckModelCosts(a *dfxAction, e dfxActionPlan, q *dashQuery) []string {
+	wantCTEs := []string{"hourly_costs", "pricing", "priced_costs"}
+	var gotCTEs []string
+	for _, c := range q.ctes {
+		gotCTEs = append(gotCTEs, c.name)
+	}
+	if !slices.Equal(gotCTEs, wantCTEs) || len(q.branches) != 1 {
+		return []string{fmt.Sprintf("%s: WITH tables are %v and %d final branches, want %v and 1", a.name, gotCTEs, len(q.branches), wantCTEs)}
+	}
+	viewCols, err := dashViewColumns(e.view)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var p dashProblems
+
+	// 1. hourly_costs: exact 17 view columns with partition-pruning WHERE.
+	hc := q.ctes[0].query
+	if len(hc.branches) != 1 {
+		p.addf("%s: hourly_costs must be a single SELECT", a.name)
+	} else {
+		b := hc.branches[0]
+		cols, probs := dfxPlainItems(a, b)
+		p = append(p, probs...)
+		if d := dfxDiffColumns(cols, viewCols); d != "" {
+			p.addf("%s: hourly_costs columns differ from %s, in its order: %s", a.name, e.view, d)
+		}
+		if got, wantFrom := dashJoin(b.clauses["FROM"]), "ref."+e.view; got != wantFrom {
+			p.addf("%s: hourly_costs FROM is %q, want %q", a.name, got, wantFrom)
+		}
+		if got := dashJoin(b.clauses["WHERE"]); got != e.prune {
+			p.addf("%s: hourly_costs WHERE is %q, want %q, the predicate of the DELETE", a.name, got, e.prune)
+		}
+		for _, clause := range []string{"GROUP BY", "HAVING", "QUALIFY", "ORDER BY", "LIMIT"} {
+			if _, ok := b.clauses[clause]; ok {
+				p.addf("%s: hourly_costs has a %s clause; a row of the mart is a row of its view", a.name, clause)
+			}
+		}
+		for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(viewCols, "window_start")}) {
+			p.addf("%s: hourly_costs: %s", a.name, msg)
+		}
+	}
+
+	// 2. pricing: non-empty model, non-null effective_from, non-negative rates,
+	// deduplicated per (LOWER(TRIM(model)), effective_from).
+	pricingCTECols := []string{
+		"model_key",
+		"effective_from",
+		"input_usd_per_1m_tokens",
+		"cached_input_usd_per_1m_tokens",
+		"output_usd_per_1m_tokens",
+		"input_tokens_include_cached",
+	}
+	pr := q.ctes[1].query
+	if len(pr.branches) != 1 {
+		p.addf("%s: pricing must be a single SELECT", a.name)
+	} else {
+		b := pr.branches[0]
+		var cols []string
+		for _, it := range b.items {
+			cols = append(cols, it.name)
+		}
+		if d := dfxDiffColumns(cols, pricingCTECols); d != "" {
+			p.addf("%s: pricing columns differ from %v: %s", a.name, pricingCTECols, d)
+		} else if got, want := dashJoin(b.items[0].toks), "LOWER ( TRIM ( MODEL ) ) AS MODEL_KEY"; got != want {
+			p.addf("%s: pricing model_key is %q, want %q", a.name, got, want)
+		}
+		if got, wantFrom := dashJoin(b.clauses["FROM"]), "ref."+dfxModelPricing; got != wantFrom {
+			p.addf("%s: pricing FROM is %q, want %q", a.name, got, wantFrom)
+		}
+		wantPricingWhere := "MODEL IS NOT NULL AND TRIM ( MODEL ) != '' AND EFFECTIVE_FROM IS NOT NULL AND INPUT_USD_PER_1M_TOKENS >= NUMERIC '0' AND CACHED_INPUT_USD_PER_1M_TOKENS >= NUMERIC '0' AND OUTPUT_USD_PER_1M_TOKENS >= NUMERIC '0'"
+		if got := dashJoin(b.clauses["WHERE"]); got != wantPricingWhere {
+			p.addf("%s: pricing WHERE is %q, want %q", a.name, got, wantPricingWhere)
+		}
+		wantPricingQualify := "ROW_NUMBER ( ) OVER ( PARTITION BY LOWER ( TRIM ( MODEL ) ) , EFFECTIVE_FROM ORDER BY INPUT_USD_PER_1M_TOKENS DESC , CACHED_INPUT_USD_PER_1M_TOKENS DESC , OUTPUT_USD_PER_1M_TOKENS DESC , COALESCE ( INPUT_TOKENS_INCLUDE_CACHED , TRUE ) DESC ) = 1"
+		if got := dashJoin(b.clauses["QUALIFY"]); got != wantPricingQualify {
+			p.addf("%s: pricing QUALIFY is %q, want %q", a.name, got, wantPricingQualify)
+		}
+		for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(dfxModelPricingColumns)}) {
+			p.addf("%s: pricing: %s", a.name, msg)
+		}
+	}
+
+	// 3. priced_costs: fanout-safe as-of LEFT JOIN + non-double-billed token math
+	// with NULL propagation when unpriced.
+	pricedExtraCols := []string{
+		"uncached_input_tokens",
+		"cached_input_tokens",
+		"billable_output_tokens",
+		"input_usd_per_1m_tokens",
+		"cached_input_usd_per_1m_tokens",
+		"output_usd_per_1m_tokens",
+	}
+	wantPricedCols := slices.Concat(viewCols, pricedExtraCols)
+	pc := q.ctes[2].query
+	if len(pc.branches) != 1 {
+		p.addf("%s: priced_costs must be a single SELECT", a.name)
+	} else {
+		b := pc.branches[0]
+		var cols []string
+		for _, it := range b.items {
+			cols = append(cols, it.name)
+		}
+		if d := dfxDiffColumns(cols, wantPricedCols); d != "" {
+			p.addf("%s: priced_costs columns differ from expected: %s", a.name, d)
+		} else {
+			for i, col := range viewCols {
+				wantItem := "C . " + strings.ToUpper(col)
+				if got := dashJoin(b.items[i].toks); got != wantItem {
+					p.addf("%s: priced_costs item %s is %q, want %q", a.name, col, got, wantItem)
+				}
+			}
+			wantExprs := map[string]string{
+				"uncached_input_tokens":          "CASE WHEN P . MODEL_KEY IS NULL THEN NULL WHEN COALESCE ( P . INPUT_TOKENS_INCLUDE_CACHED , TRUE ) THEN GREATEST ( COALESCE ( C . TOTAL_INPUT_TOKENS , 0 ) - GREATEST ( COALESCE ( C . TOTAL_CACHE_READ_INPUT_TOKENS , 0 ) , 0 ) , 0 ) ELSE GREATEST ( COALESCE ( C . TOTAL_INPUT_TOKENS , 0 ) , 0 ) END AS UNCACHED_INPUT_TOKENS",
+				"cached_input_tokens":            "CASE WHEN P . MODEL_KEY IS NULL THEN NULL ELSE GREATEST ( COALESCE ( C . TOTAL_CACHE_READ_INPUT_TOKENS , 0 ) , 0 ) END AS CACHED_INPUT_TOKENS",
+				"billable_output_tokens":         "CASE WHEN P . MODEL_KEY IS NULL THEN NULL ELSE GREATEST ( COALESCE ( C . TOTAL_OUTPUT_TOKENS , 0 ) , 0 ) END AS BILLABLE_OUTPUT_TOKENS",
+				"input_usd_per_1m_tokens":        "P . INPUT_USD_PER_1M_TOKENS",
+				"cached_input_usd_per_1m_tokens": "P . CACHED_INPUT_USD_PER_1M_TOKENS",
+				"output_usd_per_1m_tokens":       "P . OUTPUT_USD_PER_1M_TOKENS",
+			}
+			for _, it := range b.items[len(viewCols):] {
+				if want := wantExprs[it.name]; dashJoin(it.toks) != want {
+					p.addf("%s: priced_costs %s is %q, want %q", a.name, it.name, dashJoin(it.toks), want)
+				}
+			}
+		}
+		wantPricedFrom := "HOURLY_COSTS AS C LEFT JOIN PRICING AS P ON LOWER ( TRIM ( C . MODEL ) ) = P . MODEL_KEY AND P . EFFECTIVE_FROM <= DATE ( C . USAGE_HOUR )"
+		if got := dashJoin(b.clauses["FROM"]); got != wantPricedFrom {
+			p.addf("%s: priced_costs FROM is %q, want %q", a.name, got, wantPricedFrom)
+		}
+		wantPricedQualify := "ROW_NUMBER ( ) OVER ( PARTITION BY C . USAGE_HOUR , C . SERVICE_NAME , C . GEN_AI_AGENT_NAME , C . PROVIDER , C . MODEL ORDER BY P . EFFECTIVE_FROM DESC ) = 1"
+		if got := dashJoin(b.clauses["QUALIFY"]); got != wantPricedQualify {
+			p.addf("%s: priced_costs QUALIFY is %q, want %q", a.name, got, wantPricedQualify)
+		}
+		for _, msg := range dashCheckBranch(b, dashSource{
+			quals: map[string]map[string]bool{
+				"c": dashSet(viewCols),
+				"p": dashSet(pricingCTECols),
+			},
+		}) {
+			p.addf("%s: priced_costs: %s", a.name, msg)
+		}
+	}
+
+	// 4. Final SELECT: 17 view columns in order + 4 USD cost columns.
+	b := q.branches[0]
+	wantFinalCols := slices.Concat(viewCols, dfxModelCostUSDColumns)
+	var finalCols []string
+	for n, it := range b.items {
+		if it.star {
+			p.addf("%s: select item %d is a star; list the columns so that the schema of the table is explicit", a.name, n+1)
+			continue
+		}
+		finalCols = append(finalCols, it.name)
+	}
+	if d := dfxDiffColumns(finalCols, wantFinalCols); d != "" {
+		p.addf("%s: the columns differ from %s plus USD cost columns, in order: %s", a.name, e.view, d)
+	} else {
+		for i, col := range viewCols {
+			if len(b.items[i].toks) != 1 || b.items[i].toks[0].kind != dashWord || b.items[i].name != col {
+				p.addf("%s: view column %s must be a plain column passthrough, got %q", a.name, col, dashJoin(b.items[i].toks))
+			}
+		}
+		wantUSDExprs := map[string]string{
+			"estimated_input_cost_usd":        "SAFE_DIVIDE ( CAST ( UNCACHED_INPUT_TOKENS AS NUMERIC ) * INPUT_USD_PER_1M_TOKENS , NUMERIC '1000000' ) AS ESTIMATED_INPUT_COST_USD",
+			"estimated_cached_input_cost_usd": "SAFE_DIVIDE ( CAST ( CACHED_INPUT_TOKENS AS NUMERIC ) * CACHED_INPUT_USD_PER_1M_TOKENS , NUMERIC '1000000' ) AS ESTIMATED_CACHED_INPUT_COST_USD",
+			"estimated_output_cost_usd":       "SAFE_DIVIDE ( CAST ( BILLABLE_OUTPUT_TOKENS AS NUMERIC ) * OUTPUT_USD_PER_1M_TOKENS , NUMERIC '1000000' ) AS ESTIMATED_OUTPUT_COST_USD",
+			"estimated_total_cost_usd":        "SAFE_DIVIDE ( CAST ( UNCACHED_INPUT_TOKENS AS NUMERIC ) * INPUT_USD_PER_1M_TOKENS + CAST ( CACHED_INPUT_TOKENS AS NUMERIC ) * CACHED_INPUT_USD_PER_1M_TOKENS + CAST ( BILLABLE_OUTPUT_TOKENS AS NUMERIC ) * OUTPUT_USD_PER_1M_TOKENS , NUMERIC '1000000' ) AS ESTIMATED_TOTAL_COST_USD",
+		}
+		for _, it := range b.items[len(viewCols):] {
+			if want := wantUSDExprs[it.name]; dashJoin(it.toks) != want {
+				p.addf("%s: %s is %q, want %q", a.name, it.name, dashJoin(it.toks), want)
+			}
+		}
+	}
+	if got := dashJoin(b.clauses["FROM"]); got != "PRICED_COSTS" {
+		p.addf("%s: final FROM is %q, want PRICED_COSTS", a.name, got)
+	}
+	for _, clause := range []string{"WHERE", "GROUP BY", "HAVING", "QUALIFY", "ORDER BY", "LIMIT"} {
+		if _, ok := b.clauses[clause]; ok {
+			p.addf("%s: final SELECT has a %s clause", a.name, clause)
+		}
+	}
+	for _, msg := range dashCheckBranch(b, dashSource{cols: dashSet(wantPricedCols)}) {
 		p.addf("%s: %s", a.name, msg)
 	}
 	return p
@@ -2643,7 +3073,7 @@ func dfxValidateMarts(files dashFileSet) []string {
 	}
 	for _, e := range dfxPlan {
 		a := pkg.byFile[dfxDefs+e.file]
-		if a == nil || e.typ != "incremental" || dfxIsRunWindow(e.name) {
+		if a == nil || (e.typ != "incremental" && e.typ != "table") || dfxIsRunWindow(e.name) {
 			continue
 		}
 		run, err := dfxRender(a, true)
@@ -2659,6 +3089,10 @@ func dfxValidateMarts(files dashFileSet) []string {
 		p = append(p, dfxCheckProtected(a, run, q)...)
 		p = append(p, dfxCheckKept(a, q)...)
 		switch e.name {
+		case dfxModelPricing:
+			p = append(p, dfxCheckModelPricing(q)...)
+		case dfxModelCosts:
+			p = append(p, dfxCheckModelCosts(a, e, q)...)
 		case dfxStaging:
 			p = append(p, dfxCheckStaging(a, e, q, view, spansCols)...)
 		case dfxTraj:
@@ -3143,7 +3577,7 @@ func dfxCheckActionTable(p *dashProblems, pkg *dfxPackage, text string) {
 		}
 		a := pkg.byName[names[0]]
 		if a == nil || a.cfg.typ == "declaration" {
-			p.addf("%s: the action table lists %s, which is not an incremental table or an assertion of the package", dfxDoc, names[0])
+			p.addf("%s: the action table lists %s, which is not a table, incremental table or assertion of the package", dfxDoc, names[0])
 			continue
 		}
 		seen[a.name] = true
@@ -3337,7 +3771,13 @@ func dfxValidateDocs(files dashFileSet) []string {
 		"The log rollup actions `" + dfxLogsRunWindow + "` and `" + dfxLogRollup + "` carry the tag `" + dfxLogTag + "` instead",
 		"dataform run --tags " + dfxLogTag, "--vars=enable_log_volume_rollup=true",
 		"a traces-only deployment", "never reads `" + dfxLogsSource + "`",
-		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `marts/` and `assertions/`.",
+		"The definitions are in `definitions/`: `sources/` (the declarations), `staging/`, `dimensions/`, `marts/` and `assertions/`.",
+		"## Model pricing and USD FinOps", "`dim_gen_ai_model_pricing`",
+		"`input_usd_per_1m_tokens`", "`cached_input_usd_per_1m_tokens`", "`output_usd_per_1m_tokens`",
+		"`input_tokens_include_cached`", "`effective_from`",
+		"`estimated_input_cost_usd`", "`estimated_cached_input_cost_usd`", "`estimated_output_cost_usd`", "`estimated_total_cost_usd`",
+		"are `NULL` rather than coerced to `0`",
+		"existing deployments upgrading `m_gen_ai_model_costs_hourly` should run `dataform run --tags otel_marts --full-refresh` once",
 		"npm install -g @dataform/cli", "dataform init-creds bigquery", "`.df-credentials.json`",
 		"`.gitignore` in this directory lists it", "dataform compile", "dataform run --tags " + dfxTag, "--full-refresh",
 		"## Refresh model and freshness", "### Lookback completeness bound", "### What the refresh does not promise",
@@ -3526,6 +3966,7 @@ const (
 	dfxFLogsSrc       = dfxDefs + "sources/otel_logs.sqlx"
 	dfxFRunWindow     = dfxDefs + "staging/stg_run_window.sqlx"
 	dfxFStaging       = dfxDefs + "staging/stg_spans_dedup.sqlx"
+	dfxFPricing       = dfxDefs + "dimensions/dim_gen_ai_model_pricing.sqlx"
 	dfxFCosts         = dfxDefs + "marts/m_gen_ai_model_costs_hourly.sqlx"
 	dfxFTools         = dfxDefs + "marts/m_mcp_tool_usage_hourly.sqlx"
 	dfxFSessions      = dfxDefs + "marts/m_gen_ai_sessions_daily.sqlx"
@@ -3713,15 +4154,62 @@ var dfxMutations = []dfxMutation{
 	{area: "refresh", name: "run_window_unquoted_var", file: dfxFRunWindow,
 		edit: dashReplaceFirst("${JSON.stringify(dataform.projectConfig.vars.run_timestamp ?? \"\")}", "'${dataform.projectConfig.vars.run_timestamp}'"), want: "run_timestamp must be escaped with JSON.stringify(dataform.projectConfig.vars.run_timestamp)"},
 
+	{area: "refresh", name: "pricing_table_has_pre_operations", file: dfxFPricing,
+		edit: dashReplaceFirst("\nSELECT\n", "\npre_operations {\n  DECLARE window_start TIMESTAMP DEFAULT TIMESTAMP('1970-01-01 00:00:00+00')\n}\n\nSELECT\n"), want: "dim_gen_ai_model_pricing: a table action has no pre_operations"},
+	{area: "refresh", name: "pricing_table_calls_clock", file: dfxFPricing,
+		edit: dashReplaceFirst("DATE '2026-01-01' AS effective_from", "DATE(CURRENT_TIMESTAMP()) AS effective_from"), want: "dim_gen_ai_model_pricing: static dimension table must not call CURRENT_TIMESTAMP()"},
+
 	// The columns and the queries of the tables.
 	{area: "marts", name: "staging_holds_status_message", file: dfxFStaging,
 		edit: dashReplaceFirst("  error_type,\n  COALESCE(", "  error_type,\n  status_message,\n  COALESCE("), want: "stg_spans_dedup outputs status_message, which no table of the package may hold"},
 	{area: "marts", name: "staging_holds_the_attribute_bag", file: dfxFStaging,
 		edit: dashReplaceFirst("  error_type,\n  COALESCE(", "  error_type,\n  attributes,\n  COALESCE("), want: "stg_spans_dedup outputs attributes, which no table of the package may hold"},
-	{area: "marts", name: "aggregate_reads_status_message", file: dfxFCosts,
-		edit: dashReplaceFirst("WHERE usage_hour >= window_start\n\npost_operations", "WHERE usage_hour >= window_start AND status_message IS NULL\n\npost_operations"), want: "m_gen_ai_model_costs_hourly: the query mentions status_message, which the package never reads"},
-	{area: "marts", name: "aggregate_column_dropped", file: dfxFCosts,
-		edit: dashReplaceFirst("  model,\n", ""), want: "the columns differ from those of v_gen_ai_model_costs, in its order: lacks model"},
+	{area: "marts", name: "aggregate_reads_status_message", file: dfxFTools,
+		edit: dashReplaceFirst("WHERE usage_hour >= window_start\n\npost_operations", "WHERE usage_hour >= window_start AND status_message IS NULL\n\npost_operations"), want: "m_mcp_tool_usage_hourly: the query mentions status_message, which the package never reads"},
+	{area: "marts", name: "aggregate_column_dropped", file: dfxFTools,
+		edit: dashReplaceFirst("  mcp_method_name,\n", ""), want: "the columns differ from those of v_mcp_tool_usage, in its order: lacks mcp_method_name"},
+	{area: "marts", name: "pricing_negative_rate", file: dfxFPricing,
+		edit: dashReplaceFirst("NUMERIC '1.25' AS input_usd_per_1m_tokens", "NUMERIC '-1.25' AS input_usd_per_1m_tokens"), want: "dim_gen_ai_model_pricing: branch 1 input_usd_per_1m_tokens: rate \"-1.25\" must be non-negative"},
+	{area: "marts", name: "pricing_duplicate_key", file: dfxFPricing,
+		edit: dashReplaceFirst("CAST('example-small-model' AS STRING)", "CAST('EXAMPLE-LARGE-MODEL' AS STRING)"), want: "dim_gen_ai_model_pricing: duplicate pricing key (\"example-large-model\", 2026-01-01)"},
+	{area: "marts", name: "pricing_empty_model", file: dfxFPricing,
+		edit: dashReplaceFirst("CAST('example-large-model' AS STRING)", "CAST('   ' AS STRING)"), want: "dim_gen_ai_model_pricing: branch 1 model is empty"},
+	{area: "marts", name: "pricing_missing_column", file: dfxFPricing,
+		edit: dashReplaceFirst(",\n  TRUE AS input_tokens_include_cached\nUNION ALL", "\nUNION ALL"), want: "dim_gen_ai_model_pricing: branch 1 columns differ from"},
+	{area: "marts", name: "pricing_drops_exclusive_example", file: dfxFPricing,
+		edit: dashReplaceFirst("FALSE AS input_tokens_include_cached", "TRUE AS input_tokens_include_cached"), want: "seed table must include both input_tokens_include_cached=TRUE and FALSE example rows"},
+	{area: "marts", name: "costs_reads_status_message", file: dfxFCosts,
+		edit: dashReplaceFirst("  WHERE usage_hour >= window_start\n),", "  WHERE usage_hour >= window_start AND status_message IS NULL\n),"), want: "m_gen_ai_model_costs_hourly: the query mentions status_message, which the package never reads"},
+	{area: "marts", name: "costs_inner_join_drops_unpriced_models", file: dfxFCosts,
+		edit: dashReplaceFirst("LEFT JOIN pricing AS p", "INNER JOIN pricing AS p"), want: "m_gen_ai_model_costs_hourly: priced_costs FROM is"},
+	{area: "marts", name: "costs_drops_effective_date_bound", file: dfxFCosts,
+		edit: dashReplaceFirst("    AND p.effective_from <= DATE(c.usage_hour)\n", ""), want: "m_gen_ai_model_costs_hourly: priced_costs FROM is"},
+	{area: "marts", name: "costs_drops_fanout_qualify", file: dfxFCosts,
+		edit: dashReplaceFirst("  QUALIFY ROW_NUMBER() OVER (\n    PARTITION BY c.usage_hour, c.service_name, c.gen_ai_agent_name, c.provider, c.model\n    ORDER BY p.effective_from DESC\n  ) = 1\n)", ")"), want: "m_gen_ai_model_costs_hourly: priced_costs QUALIFY is"},
+	{area: "marts", name: "costs_drops_pricing_dedup_qualify", file: dfxFCosts,
+		edit: dashReplaceFirst("  QUALIFY ROW_NUMBER() OVER (\n    PARTITION BY LOWER(TRIM(model)), effective_from\n    ORDER BY input_usd_per_1m_tokens DESC, cached_input_usd_per_1m_tokens DESC, output_usd_per_1m_tokens DESC, COALESCE(input_tokens_include_cached, TRUE) DESC\n  ) = 1\n),", "),"), want: "m_gen_ai_model_costs_hourly: pricing QUALIFY is"},
+	{area: "marts", name: "costs_drops_pricing_tiebreaker", file: dfxFCosts,
+		edit: dashReplaceFirst(", COALESCE(input_tokens_include_cached, TRUE) DESC", ""), want: "m_gen_ai_model_costs_hourly: pricing QUALIFY is"},
+	{area: "marts", name: "costs_drops_negative_rate_filter", file: dfxFCosts,
+		edit: dashReplaceFirst("    AND output_usd_per_1m_tokens >= NUMERIC '0'\n", ""), want: "m_gen_ai_model_costs_hourly: pricing WHERE is"},
+	{area: "marts", name: "costs_coalesces_missing_model_to_zero", file: dfxFCosts,
+		edit: dashReplaceFirst("      WHEN p.model_key IS NULL THEN NULL\n      WHEN COALESCE(p.input_tokens_include_cached", "      WHEN p.model_key IS NULL THEN 0\n      WHEN COALESCE(p.input_tokens_include_cached"), want: "m_gen_ai_model_costs_hourly: priced_costs uncached_input_tokens is"},
+	{area: "marts", name: "costs_double_bills_cached_input_tokens", file: dfxFCosts,
+		edit: dashReplaceFirst("GREATEST(COALESCE(c.total_input_tokens, 0) - GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0), 0)", "GREATEST(COALESCE(c.total_input_tokens, 0), 0)"), want: "m_gen_ai_model_costs_hourly: priced_costs uncached_input_tokens is"},
+	{area: "marts", name: "costs_drops_negative_uncached_clamp", file: dfxFCosts,
+		edit: dashReplaceFirst("GREATEST(COALESCE(c.total_input_tokens, 0) - GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0), 0)", "COALESCE(c.total_input_tokens, 0) - GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0)"), want: "m_gen_ai_model_costs_hourly: priced_costs uncached_input_tokens is"},
+	{area: "marts", name: "costs_drops_negative_cache_read_guard", file: dfxFCosts,
+		edit: dashReplaceFirst("GREATEST(COALESCE(c.total_input_tokens, 0) - GREATEST(COALESCE(c.total_cache_read_input_tokens, 0), 0), 0)", "GREATEST(COALESCE(c.total_input_tokens, 0) - COALESCE(c.total_cache_read_input_tokens, 0), 0)"), want: "m_gen_ai_model_costs_hourly: priced_costs uncached_input_tokens is"},
+	{area: "marts", name: "costs_drops_null_token_coalesce", file: dfxFCosts,
+		edit: dashReplaceFirst("COALESCE(c.total_input_tokens, 0)", "c.total_input_tokens"), want: "m_gen_ai_model_costs_hourly: priced_costs uncached_input_tokens is"},
+	{area: "marts", name: "costs_wrong_usd_divisor", file: dfxFCosts,
+		edit: dashReplaceFirst("SAFE_DIVIDE(CAST(uncached_input_tokens AS NUMERIC) * input_usd_per_1m_tokens, NUMERIC '1000000')", "SAFE_DIVIDE(CAST(uncached_input_tokens AS NUMERIC) * input_usd_per_1m_tokens, NUMERIC '1000')"), want: "m_gen_ai_model_costs_hourly: estimated_input_cost_usd is"},
+	{area: "marts", name: "costs_drops_usd_total_column", file: dfxFCosts,
+		edit: dashReplaceFirst(",\n  SAFE_DIVIDE(\n    CAST(uncached_input_tokens AS NUMERIC) * input_usd_per_1m_tokens\n      + CAST(cached_input_tokens AS NUMERIC) * cached_input_usd_per_1m_tokens\n      + CAST(billable_output_tokens AS NUMERIC) * output_usd_per_1m_tokens,\n    NUMERIC '1000000'\n  ) AS estimated_total_cost_usd", ""), want: "lacks estimated_total_cost_usd"},
+	{area: "marts", name: "costs_where_differs_from_delete", file: dfxFCosts,
+		edit: dashReplaceFirst("  WHERE usage_hour >= window_start\n),", "  WHERE usage_hour > window_start\n),"), want: `hourly_costs WHERE is "USAGE_HOUR > WINDOW_START"`},
+	{area: "marts", name: "costs_view_column_reordered", file: dfxFCosts,
+		edit: dashReplaceFirst("SELECT\n  usage_hour,\n  service_name,\n", "SELECT\n  service_name,\n  usage_hour,\n"), want: "column 1 is service_name, want usage_hour"},
 	{area: "marts", name: "log_volume_rollup_outputs_raw_attributes", file: dfxFLogRollup,
 		edit: dashReplaceFirst("\n  severity_number,\n  COUNT(*)", "\n  severity_number,\n  attributes,\n  COUNT(*)"), want: "m_otel_log_volume_rollup outputs attributes, which no table of the package may hold"},
 	{area: "marts", name: "log_volume_rollup_error_count_from_raw_number", file: dfxFLogRollup,
@@ -3738,15 +4226,15 @@ var dfxMutations = []dfxMutation{
 		edit: dashReplaceFirst("COALESCE(NULLIF(event_name, ''), JSON_VALUE(attributes, '$.\"event.name\"'), '')", "COALESCE(NULLIF(event_name, ''), JSON_VALUE(attributes, '$.\"event.name\"'))"), want: "WHERE must use null-safe COALESCE(..., '') LIKE 'gen_ai.%'"},
 	{area: "marts", name: "log_volume_rollup_wrong_group_by", file: dfxFLogRollup,
 		edit: dashReplaceFirst("GROUP BY usage_hour, service_name, log_name, severity, severity_number", "GROUP BY usage_hour, service_name"), want: "GROUP BY is \"USAGE_HOUR , SERVICE_NAME\""},
-	{area: "marts", name: "aggregate_column_added", file: dfxFCosts,
+	{area: "marts", name: "aggregate_column_added", file: dfxFTools,
 		edit: dashReplaceFirst("SELECT\n  usage_hour,", "SELECT\n  spare_column,\n  usage_hour,"), want: "has the extra column spare_column"},
-	{area: "marts", name: "aggregate_columns_reordered", file: dfxFCosts,
+	{area: "marts", name: "aggregate_columns_reordered", file: dfxFTools,
 		edit: dashReplaceFirst("  usage_hour,\n  service_name,\n", "  service_name,\n  usage_hour,\n"), want: "column 1 is service_name, want usage_hour"},
-	{area: "marts", name: "aggregate_selects_a_star", file: dfxFCosts,
+	{area: "marts", name: "aggregate_selects_a_star", file: dfxFTools,
 		edit: dashReplaceFirst("SELECT\n  usage_hour,\n  service_name,", "SELECT\n  *,\n  service_name,"), want: "select item 1 is a star; list the columns so that the schema of the table is explicit"},
-	{area: "marts", name: "aggregate_groups_rows", file: dfxFCosts,
+	{area: "marts", name: "aggregate_groups_rows", file: dfxFTools,
 		edit: dashReplaceFirst("WHERE usage_hour >= window_start\n\npost_operations", "WHERE usage_hour >= window_start\nGROUP BY usage_hour\n\npost_operations"), want: "the query has a GROUP BY clause; a row of a mart is a row of its view"},
-	{area: "marts", name: "aggregate_where_differs_from_delete", file: dfxFCosts,
+	{area: "marts", name: "aggregate_where_differs_from_delete", file: dfxFTools,
 		edit: dashReplaceFirst("WHERE usage_hour >= window_start\n\npost_operations", "WHERE usage_hour > window_start\n\npost_operations"), want: `WHERE is "USAGE_HOUR > WINDOW_START"`},
 	{area: "marts", name: "aggregate_reads_another_view", file: dfxFSessions,
 		edit: dashReplaceFirst("FROM ${ref(\"v_gen_ai_sessions\")}", "FROM ${ref(\"v_mcp_tool_usage\")}"), want: `FROM is "ref.v_mcp_tool_usage", want "ref.v_gen_ai_sessions"`},
@@ -3906,6 +4394,12 @@ var dfxMutations = []dfxMutation{
 		edit: dashEditLine("| `m_gen_ai_agent_trajectory` | incremental", "`stg_spans_dedup`", "`v_gen_ai_spans`"), want: "the action table says m_gen_ai_agent_trajectory reads [stg_run_window v_gen_ai_spans], want [stg_run_window stg_spans_dedup]"},
 	{area: "docs", name: "mart_row_missing", file: dfxDoc,
 		edit: dfxDropLine("| `m_mcp_tool_usage_hourly` | incremental"), want: "the action table has no row for m_mcp_tool_usage_hourly"},
+	{area: "docs", name: "pricing_row_missing", file: dfxDoc,
+		edit: dfxDropLine("| `dim_gen_ai_model_pricing` | table"), want: "the action table has no row for dim_gen_ai_model_pricing"},
+	{area: "docs", name: "pricing_section_missing", file: dfxDoc,
+		edit: dashReplaceFirst("## Model pricing and USD FinOps", "## Pricing"), want: `lacks "## Model pricing and USD FinOps"`},
+	{area: "docs", name: "pricing_null_contract_removed", file: dfxDoc,
+		edit: dashReplaceFirst("are `NULL` rather than coerced to `0`", "default to `0`"), want: "lacks \"are `NULL` rather than coerced to `0`\""},
 	{area: "docs", name: "type_documented_wrongly", file: dfxDoc,
 		edit: dashEditLine("| `assert_no_orphan_tokens` | assertion", "| assertion |", "| incremental |"), want: `the action table gives assert_no_orphan_tokens the type "incremental", want "assertion"`},
 	{area: "docs", name: "declaration_row_incomplete", file: dfxDoc,
@@ -7443,4 +7937,379 @@ func TestDataformV1SchemaFreezeAndTVFContract(t *testing.T) {
 			t.Errorf("mart/staging %q does not reference the shared run window", name)
 		}
 	}
+}
+
+// TestDataformModelPricingAndCostSemantics parses dim_gen_ai_model_pricing.sqlx
+// and m_gen_ai_model_costs_hourly.sqlx and evaluates the exact as-of LEFT JOIN,
+// fanout deduplication, inclusive vs exclusive cached-input handling, non-negative
+// clamps, and NULL propagation on unpriced or invalid-rate rows.
+func TestDataformModelPricingAndCostSemantics(t *testing.T) {
+	files := dashLoadFileSet(t)
+	pkg := dfxLoad(files)
+
+	pricingAction := pkg.byName[dfxModelPricing]
+	if pricingAction == nil {
+		t.Fatalf("missing action %s", dfxModelPricing)
+	}
+	pricingRun, err := dfxRender(pricingAction, true)
+	if err != nil {
+		t.Fatalf("render %s: %v", dfxModelPricing, err)
+	}
+	pricingQ, err := dashParseSQL(pricingRun.body)
+	if err != nil {
+		t.Fatalf("parse %s: %v", dfxModelPricing, err)
+	}
+	seedRows, probs := dfxParsePricingRows(pricingQ)
+	if len(probs) != 0 {
+		t.Fatalf("dfxParsePricingRows(%s): %v", dfxModelPricing, probs)
+	}
+
+	costsAction := pkg.byName[dfxModelCosts]
+	if costsAction == nil {
+		t.Fatalf("missing action %s", dfxModelCosts)
+	}
+	costsRun, err := dfxRender(costsAction, true)
+	if err != nil {
+		t.Fatalf("render %s: %v", dfxModelCosts, err)
+	}
+	costsQ, err := dashParseSQL(costsRun.body)
+	if err != nil {
+		t.Fatalf("parse %s: %v", dfxModelCosts, err)
+	}
+	var costsPlan dfxActionPlan
+	for _, e := range dfxPlan {
+		if e.name == dfxModelCosts {
+			costsPlan = e
+			break
+		}
+	}
+	if probs := dfxCheckModelCosts(costsAction, costsPlan, costsQ); len(probs) != 0 {
+		t.Fatalf("dfxCheckModelCosts(%s): %v", dfxModelCosts, probs)
+	}
+
+	type hourlyInput struct {
+		usageHour      time.Time
+		model          *string
+		totalInput     *int64
+		totalCacheRead *int64
+		totalOutput    *int64
+	}
+	type costOutput struct {
+		rowCount       int
+		inputUSD       *big.Rat
+		cachedInputUSD *big.Rat
+		outputUSD      *big.Rat
+		totalUSD       *big.Rat
+	}
+	oneMillion := big.NewRat(1_000_000, 1)
+	rat := func(s string) *big.Rat {
+		r, ok := new(big.Rat).SetString(s)
+		if !ok {
+			t.Fatalf("invalid rational %q", s)
+		}
+		return r
+	}
+	strPtr := func(s string) *string { return &s }
+	i64Ptr := func(v int64) *int64 { return &v }
+	coalesceZero := func(p *int64) int64 {
+		if p == nil {
+			return 0
+		}
+		return *p
+	}
+
+	// evalPricedCost mirrors the verified pricing + priced_costs + final SELECT
+	// SQL of m_gen_ai_model_costs_hourly.sqlx.
+	evalPricedCost := func(pricingTable []dfxPricingRow, row hourlyInput) costOutput {
+		// Step 1: pricing CTE filter + QUALIFY dedup per (LOWER(TRIM(model)), effective_from).
+		type priceKey struct{ modelKey, effectiveFrom string }
+		dedup := map[priceKey]dfxPricingRow{}
+		for _, pr := range pricingTable {
+			norm := strings.ToLower(strings.TrimSpace(pr.model))
+			if norm == "" || pr.effectiveFrom == "" ||
+				pr.inputUSDPer1M == nil || pr.inputUSDPer1M.Sign() < 0 ||
+				pr.cachedInputUSDPer1M == nil || pr.cachedInputUSDPer1M.Sign() < 0 ||
+				pr.outputUSDPer1M == nil || pr.outputUSDPer1M.Sign() < 0 {
+				continue
+			}
+			k := priceKey{modelKey: norm, effectiveFrom: pr.effectiveFrom}
+			prev, exists := dedup[k]
+			if !exists {
+				dedup[k] = pr
+				continue
+			}
+			// ORDER BY input DESC, cached_input DESC, output DESC, COALESCE(input_tokens_include_cached, TRUE) DESC
+			cmp := pr.inputUSDPer1M.Cmp(prev.inputUSDPer1M)
+			if cmp == 0 {
+				cmp = pr.cachedInputUSDPer1M.Cmp(prev.cachedInputUSDPer1M)
+			}
+			if cmp == 0 {
+				cmp = pr.outputUSDPer1M.Cmp(prev.outputUSDPer1M)
+			}
+			if cmp == 0 && pr.inputTokensIncludeCached != prev.inputTokensIncludeCached {
+				if pr.inputTokensIncludeCached {
+					cmp = 1
+				} else {
+					cmp = -1
+				}
+			}
+			if cmp > 0 {
+				dedup[k] = pr
+			}
+		}
+
+		// Step 2: priced_costs LEFT JOIN + QUALIFY ROW_NUMBER() OVER (... ORDER BY effective_from DESC) = 1.
+		usageDate := row.usageHour.UTC().Format("2006-01-02")
+		var matched *dfxPricingRow
+		if row.model != nil {
+			normModel := strings.ToLower(strings.TrimSpace(*row.model))
+			for k, pr := range dedup {
+				if k.modelKey != normModel || k.effectiveFrom > usageDate {
+					continue
+				}
+				if matched == nil || pr.effectiveFrom > matched.effectiveFrom {
+					cp := pr
+					matched = &cp
+				}
+			}
+		}
+		if matched == nil {
+			return costOutput{rowCount: 1}
+		}
+
+		totalInput := coalesceZero(row.totalInput)
+		cacheReadNonNeg := max(coalesceZero(row.totalCacheRead), 0)
+		var uncached int64
+		if matched.inputTokensIncludeCached {
+			uncached = max(totalInput-cacheReadNonNeg, 0)
+		} else {
+			uncached = max(totalInput, 0)
+		}
+		billableOutput := max(coalesceZero(row.totalOutput), 0)
+
+		inNum := new(big.Rat).Mul(big.NewRat(uncached, 1), matched.inputUSDPer1M)
+		cachedNum := new(big.Rat).Mul(big.NewRat(cacheReadNonNeg, 1), matched.cachedInputUSDPer1M)
+		outNum := new(big.Rat).Mul(big.NewRat(billableOutput, 1), matched.outputUSDPer1M)
+		totalNum := new(big.Rat).Add(new(big.Rat).Add(inNum, cachedNum), outNum)
+
+		return costOutput{
+			rowCount:       1,
+			inputUSD:       new(big.Rat).Quo(inNum, oneMillion),
+			cachedInputUSD: new(big.Rat).Quo(cachedNum, oneMillion),
+			outputUSD:      new(big.Rat).Quo(outNum, oneMillion),
+			totalUSD:       new(big.Rat).Quo(totalNum, oneMillion),
+		}
+	}
+
+	assertRatEq := func(t *testing.T, label string, got, want *big.Rat) {
+		t.Helper()
+		if want == nil {
+			if got != nil {
+				t.Errorf("%s = %s, want NULL", label, got.FloatString(9))
+			}
+			return
+		}
+		if got == nil {
+			t.Errorf("%s = NULL, want %s", label, want.FloatString(9))
+			return
+		}
+		if got.Cmp(want) != 0 {
+			t.Errorf("%s = %s, want %s", label, got.FloatString(9), want.FloatString(9))
+		}
+	}
+
+	t.Run("inclusive_model_avoids_double_billing_cached_tokens", func(t *testing.T) {
+		// example-large-model: input=$1.25/1M, cached=$0.3125/1M, output=$10.00/1M, inclusive=TRUE.
+		// 1,000,000 total input with 400,000 cache read -> 600,000 uncached + 400,000 cached.
+		got := evalPricedCost(seedRows, hourlyInput{
+			usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+			model:          strPtr("example-large-model"),
+			totalInput:     i64Ptr(1_000_000),
+			totalCacheRead: i64Ptr(400_000),
+			totalOutput:    i64Ptr(200_000),
+		})
+		if got.rowCount != 1 {
+			t.Fatalf("rowCount = %d, want 1", got.rowCount)
+		}
+		assertRatEq(t, "inputUSD", got.inputUSD, rat("0.75"))
+		assertRatEq(t, "cachedInputUSD", got.cachedInputUSD, rat("0.125"))
+		assertRatEq(t, "outputUSD", got.outputUSD, rat("2.00"))
+		assertRatEq(t, "totalUSD", got.totalUSD, rat("2.875"))
+	})
+
+	t.Run("exclusive_model_does_not_subtract_cached_from_input", func(t *testing.T) {
+		// example-exclusive-input-model: input=$3.00/1M, cached=$0.30/1M, output=$15.00/1M, inclusive=FALSE.
+		// 500,000 uncached input + 800,000 cached input (> input!) must bill full 500k uncached + 800k cached.
+		got := evalPricedCost(seedRows, hourlyInput{
+			usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+			model:          strPtr("example-exclusive-input-model"),
+			totalInput:     i64Ptr(500_000),
+			totalCacheRead: i64Ptr(800_000),
+			totalOutput:    i64Ptr(100_000),
+		})
+		assertRatEq(t, "inputUSD", got.inputUSD, rat("1.50"))
+		assertRatEq(t, "cachedInputUSD", got.cachedInputUSD, rat("0.24"))
+		assertRatEq(t, "outputUSD", got.outputUSD, rat("1.50"))
+		assertRatEq(t, "totalUSD", got.totalUSD, rat("3.24"))
+	})
+
+	t.Run("inclusive_model_clamps_malformed_cache_exceeding_input_and_negative_cache", func(t *testing.T) {
+		gotOver := evalPricedCost(seedRows, hourlyInput{
+			usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+			model:          strPtr("example-large-model"),
+			totalInput:     i64Ptr(100_000),
+			totalCacheRead: i64Ptr(400_000),
+			totalOutput:    i64Ptr(0),
+		})
+		assertRatEq(t, "over-cache inputUSD", gotOver.inputUSD, rat("0"))
+		assertRatEq(t, "over-cache cachedInputUSD", gotOver.cachedInputUSD, rat("0.125"))
+		assertRatEq(t, "over-cache totalUSD", gotOver.totalUSD, rat("0.125"))
+
+		gotNegCache := evalPricedCost(seedRows, hourlyInput{
+			usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+			model:          strPtr("example-large-model"),
+			totalInput:     i64Ptr(1_000_000),
+			totalCacheRead: i64Ptr(-500_000),
+			totalOutput:    i64Ptr(0),
+		})
+		// Negative cache read must be clamped to 0 before subtraction, never inflating uncached input to 1.5M.
+		assertRatEq(t, "neg-cache inputUSD", gotNegCache.inputUSD, rat("1.25"))
+		assertRatEq(t, "neg-cache cachedInputUSD", gotNegCache.cachedInputUSD, rat("0"))
+		assertRatEq(t, "neg-cache totalUSD", gotNegCache.totalUSD, rat("1.25"))
+	})
+
+	t.Run("null_token_counts_on_priced_model_coalesce_to_zero_without_poisoning", func(t *testing.T) {
+		// Defensive COALESCE(..., 0) ensures a customized view emitting NULL token sums
+		// does not poison GREATEST(NULL, 0) -> NULL on a priced model.
+		gotNullCache := evalPricedCost(seedRows, hourlyInput{
+			usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+			model:          strPtr("example-large-model"),
+			totalInput:     i64Ptr(1_000_000),
+			totalCacheRead: nil,
+			totalOutput:    i64Ptr(100_000),
+		})
+		assertRatEq(t, "null-cache inputUSD", gotNullCache.inputUSD, rat("1.25"))
+		assertRatEq(t, "null-cache cachedInputUSD", gotNullCache.cachedInputUSD, rat("0"))
+		assertRatEq(t, "null-cache outputUSD", gotNullCache.outputUSD, rat("1.00"))
+		assertRatEq(t, "null-cache totalUSD", gotNullCache.totalUSD, rat("2.25"))
+
+		gotAllNullTokens := evalPricedCost(seedRows, hourlyInput{
+			usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+			model:          strPtr("example-large-model"),
+			totalInput:     nil,
+			totalCacheRead: nil,
+			totalOutput:    nil,
+		})
+		assertRatEq(t, "all-null-tokens totalUSD", gotAllNullTokens.totalUSD, rat("0"))
+	})
+
+	t.Run("missing_and_null_model_preserve_row_with_null_usd", func(t *testing.T) {
+		for name, model := range map[string]*string{
+			"unknown": strPtr("unpriced-model-v1"),
+			"null":    nil,
+		} {
+			got := evalPricedCost(seedRows, hourlyInput{
+				usageHour:      time.Date(2026, 3, 15, 14, 0, 0, 0, time.UTC),
+				model:          model,
+				totalInput:     i64Ptr(1_000_000),
+				totalCacheRead: i64Ptr(200_000),
+				totalOutput:    i64Ptr(100_000),
+			})
+			if got.rowCount != 1 {
+				t.Fatalf("%s: rowCount = %d, want 1", name, got.rowCount)
+			}
+			assertRatEq(t, name+" inputUSD", got.inputUSD, nil)
+			assertRatEq(t, name+" cachedInputUSD", got.cachedInputUSD, nil)
+			assertRatEq(t, name+" outputUSD", got.outputUSD, nil)
+			assertRatEq(t, name+" totalUSD", got.totalUSD, nil)
+		}
+	})
+
+	t.Run("case_whitespace_normalization_effective_date_versioning_dedup_and_negative_rate_guard", func(t *testing.T) {
+		// Case and whitespace normalization against seed row example-small-model ($0.15/$0.0375/$0.60).
+		gotNorm := evalPricedCost(seedRows, hourlyInput{
+			usageHour:   time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC),
+			model:       strPtr("  EXAMPLE-SMALL-MODEL  "),
+			totalInput:  i64Ptr(1_000_000),
+			totalOutput: i64Ptr(1_000_000),
+		})
+		assertRatEq(t, "normalized totalUSD", gotNorm.totalUSD, rat("0.75"))
+
+		// Effective-date versioning + duplicate key + equal-rate 4th tie-breaker + negative-rate filtering.
+		versioned := append(slices.Clone(seedRows),
+			dfxPricingRow{
+				model: "example-large-model", effectiveFrom: "2026-06-01",
+				inputUSDPer1M: rat("0.50"), cachedInputUSDPer1M: rat("0.10"), outputUSDPer1M: rat("4.00"),
+				inputTokensIncludeCached: true,
+			},
+			// Duplicate (model, effective_from) with lower rate must be deduplicated cleanly (1 row, higher rate wins).
+			dfxPricingRow{
+				model: "EXAMPLE-LARGE-MODEL", effectiveFrom: "2026-06-01",
+				inputUSDPer1M: rat("0.25"), cachedInputUSDPer1M: rat("0.05"), outputUSDPer1M: rat("2.00"),
+				inputTokensIncludeCached: true,
+			},
+			// Equal-rate duplicate differing only in input_tokens_include_cached: TRUE wins deterministically via 4th tie-breaker.
+			dfxPricingRow{
+				model: "equal-rate-tie-model", effectiveFrom: "2026-01-01",
+				inputUSDPer1M: rat("2.00"), cachedInputUSDPer1M: rat("0.50"), outputUSDPer1M: rat("8.00"),
+				inputTokensIncludeCached: false,
+			},
+			dfxPricingRow{
+				model: "EQUAL-RATE-TIE-MODEL", effectiveFrom: "2026-01-01",
+				inputUSDPer1M: rat("2.00"), cachedInputUSDPer1M: rat("0.50"), outputUSDPer1M: rat("8.00"),
+				inputTokensIncludeCached: true,
+			},
+			// Negative rate row must be ignored fail-closed -> NULL cost.
+			dfxPricingRow{
+				model: "bad-negative-model", effectiveFrom: "2026-01-01",
+				inputUSDPer1M: rat("-1.00"), cachedInputUSDPer1M: rat("0.10"), outputUSDPer1M: rat("1.00"),
+				inputTokensIncludeCached: true,
+			},
+		)
+
+		// Before earliest effective_from (2025-12-31) -> NULL.
+		gotBefore := evalPricedCost(versioned, hourlyInput{
+			usageHour:  time.Date(2025, 12, 31, 23, 0, 0, 0, time.UTC),
+			model:      strPtr("example-large-model"),
+			totalInput: i64Ptr(1_000_000),
+		})
+		assertRatEq(t, "before effective_from totalUSD", gotBefore.totalUSD, nil)
+
+		// May 2026 -> 2026-01-01 rate ($1.25/1M).
+		gotMay := evalPricedCost(versioned, hourlyInput{
+			usageHour:  time.Date(2026, 5, 20, 12, 0, 0, 0, time.UTC),
+			model:      strPtr("example-large-model"),
+			totalInput: i64Ptr(1_000_000),
+		})
+		assertRatEq(t, "May 2026 totalUSD", gotMay.totalUSD, rat("1.25"))
+
+		// June 2026 -> 2026-06-01 deduplicated rate ($0.50/1M), single row.
+		gotJune := evalPricedCost(versioned, hourlyInput{
+			usageHour:  time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+			model:      strPtr("example-large-model"),
+			totalInput: i64Ptr(1_000_000),
+		})
+		if gotJune.rowCount != 1 {
+			t.Fatalf("June 2026 rowCount = %d, want 1", gotJune.rowCount)
+		}
+		assertRatEq(t, "June 2026 totalUSD", gotJune.totalUSD, rat("0.50"))
+
+		// Equal-rate duplicate selects input_tokens_include_cached=TRUE deterministically:
+		// 1M total input with 500k cache read -> 500k*$2 + 500k*$0.50 = $1.25 (not $2.25).
+		gotTie := evalPricedCost(versioned, hourlyInput{
+			usageHour:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+			model:          strPtr("equal-rate-tie-model"),
+			totalInput:     i64Ptr(1_000_000),
+			totalCacheRead: i64Ptr(500_000),
+		})
+		assertRatEq(t, "equal-rate tie totalUSD", gotTie.totalUSD, rat("1.25"))
+
+		// Negative rate filtered out -> NULL.
+		gotBad := evalPricedCost(versioned, hourlyInput{
+			usageHour:  time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+			model:      strPtr("bad-negative-model"),
+			totalInput: i64Ptr(1_000_000),
+		})
+		assertRatEq(t, "negative-rate totalUSD", gotBad.totalUSD, nil)
+	})
 }

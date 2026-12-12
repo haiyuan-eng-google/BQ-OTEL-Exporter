@@ -1,0 +1,63 @@
+/*
+ * Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * FinOps model pricing dimension table: operator-maintained USD rates per
+ * 1,000,000 tokens, joined into m_gen_ai_model_costs_hourly to estimate hourly
+ * spend across uncached input, cached input and output tokens.
+ *
+ * The rows shipped below are illustrative placeholders with no real vendor
+ * pricing baked into the package. Replace or extend them with the model names
+ * (matching v_gen_ai_model_costs.model, case-insensitive after TRIM) and
+ * negotiated rates of your deployment, or replace this action with a
+ * declaration pointing at an externally managed billing catalog table.
+ *
+ * Columns:
+ *   - model: model identifier matched case-insensitively after TRIM against
+ *     v_gen_ai_model_costs.model.
+ *   - effective_from: UTC DATE on which the rate row takes effect. Multiple
+ *     rows for the same model with different effective_from dates preserve
+ *     historical pricing across incremental runs and full refreshes; the mart
+ *     picks the latest effective_from <= DATE(usage_hour).
+ *   - input_usd_per_1m_tokens: USD per 1,000,000 uncached input tokens (>= 0).
+ *   - cached_input_usd_per_1m_tokens: USD per 1,000,000 cache-read input
+ *     tokens (>= 0).
+ *   - output_usd_per_1m_tokens: USD per 1,000,000 output tokens (>= 0). Under
+ *     OpenTelemetry GenAI semantic conventions, reasoning tokens are included
+ *     in output_tokens and are therefore billed at this rate.
+ *   - input_tokens_include_cached: TRUE when gen_ai.usage.input_tokens already
+ *     includes gen_ai.usage.cache_read.input_tokens (uncached input tokens are
+ *     computed as GREATEST(total_input_tokens - GREATEST(total_cache_read_input_tokens, 0), 0)
+ *     so cached tokens are never double-billed); FALSE when your SDK reports
+ *     gen_ai.usage.input_tokens as uncached tokens only (uncached input tokens
+ *     are computed as GREATEST(total_input_tokens, 0)).
+ */
+config {
+  type: "table",
+  tags: ["otel_marts"],
+  description: "Operator-overridable USD per-1M-token FinOps model pricing lookup table joined into m_gen_ai_model_costs_hourly."
+}
+
+SELECT
+  CAST('example-large-model' AS STRING) AS model,
+  DATE '2026-01-01' AS effective_from,
+  NUMERIC '1.25' AS input_usd_per_1m_tokens,
+  NUMERIC '0.3125' AS cached_input_usd_per_1m_tokens,
+  NUMERIC '10.00' AS output_usd_per_1m_tokens,
+  TRUE AS input_tokens_include_cached
+UNION ALL
+SELECT
+  CAST('example-small-model' AS STRING) AS model,
+  DATE '2026-01-01' AS effective_from,
+  NUMERIC '0.15' AS input_usd_per_1m_tokens,
+  NUMERIC '0.0375' AS cached_input_usd_per_1m_tokens,
+  NUMERIC '0.60' AS output_usd_per_1m_tokens,
+  TRUE AS input_tokens_include_cached
+UNION ALL
+SELECT
+  CAST('example-exclusive-input-model' AS STRING) AS model,
+  DATE '2026-01-01' AS effective_from,
+  NUMERIC '3.00' AS input_usd_per_1m_tokens,
+  NUMERIC '0.30' AS cached_input_usd_per_1m_tokens,
+  NUMERIC '15.00' AS output_usd_per_1m_tokens,
+  FALSE AS input_tokens_include_cached
