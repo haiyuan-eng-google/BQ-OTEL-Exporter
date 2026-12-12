@@ -151,9 +151,19 @@ The promise is deliberately narrow: **the views remove retry duplicates**.
   separates identical records only within a batch.
 - A log record with neither an event nor an observed time is stamped with the
   receive time, which differs on every retry, so its retries are not collapsed.
-- Equal ordering keys can still tie. `ROW_NUMBER` does not order peers
-  deterministically, so no deterministic winner is promised among conflicting
-  rows that tie on every ordering key.
+- Equal ordering keys can still tie. Across exporter retries,
+  `receive_time_unix_nano` stamps exporter wall-clock `time.Now().UnixNano()`,
+  which ordinarily advances across backoff retries; because retry copies of an
+  unmutated batch carry identical OTLP payloads, keeping any copy is
+  payload-equivalent even when two attempts tie on a coarse clock or step
+  backward across an NTP adjustment or persistent-queue restart. For
+  payload-divergent rows that tie on every `v1.0.0` ordering key
+  (`otel_spans_dedup`: `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`;
+  `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
+  `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`),
+  `ROW_NUMBER()` intentionally selects an arbitrary winner (see the settled
+  tie-ordering contract below, including the reserved
+  `COALESCE(is_truncated, FALSE) ASC` leading term for `v1.1` (`v0.5.0`)).
 - Duplicates from outside the retry window (fan-out to several pipelines,
   several collectors exporting the same telemetry, upstream SDK retries) are
   outside what the exporter can bound. The view is the correctness backstop for
@@ -392,8 +402,25 @@ WHERE service_name = 'checkout-agent';
   Settled in `v1.0.0` (staged in `v0alpha3`): upstream `insert_id` attributes bypass synthesis, and
   operators may set `logs.synthesize_insert_id: false` on high-volume access-log
   pipelines at the explicit cost of withdrawing retry deduplication for ID-less logs.
-- **A total order for conflicting rows that tie on every deduplication ordering
-  key.** Today a tie has no deterministic winner.
+- **Deterministic `*_dedup` full-tie ordering.**
+  Settled in `v1.0.0`: each signal's `*_dedup` view orders candidates strictly
+  on its documented window keys (`otel_spans_dedup`:
+  `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`;
+  `otel_logs_dedup`:
+  `ORDER BY receive_time_unix_nano DESC, receive_time DESC`;
+  `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`). Across
+  exporter retries, `receive_time_unix_nano` stamps exporter wall-clock
+  `time.Now().UnixNano()`, which ordinarily advances across backoff retries;
+  because retry copies of an unmutated batch carry identical OTLP payloads,
+  keeping any copy is payload-equivalent even when two attempts tie on a coarse
+  clock or step backward across an NTP adjustment or persistent-queue restart.
+  For payload-divergent rows from distinct producers or parallel collectors
+  that tie on every `v1.0.0` ordering key, `ROW_NUMBER()` intentionally picks
+  an arbitrary winner rather than hashing `JSON` payload columns at query time.
+  Once truncate-and-flag lands in `v1.1` (`v0.5.0`),
+  `COALESCE(is_truncated, FALSE) ASC` is reserved as the leading `ORDER BY`
+  term so a full copy always outranks a truncated copy before the timestamp
+  tie-breakers run.
 
 ## Why the schema is the durable artifact
 

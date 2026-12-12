@@ -13,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testsupport"
 )
 
@@ -434,5 +435,232 @@ func TestMakefileMdatagenGuard(t *testing.T) {
 	cpIdx := strings.Index(makefile, `cp "$$stage/documentation.md" documentation.md`)
 	if guardIdx < 0 || statusIdx < 0 || cpIdx < 0 || guardIdx >= statusIdx || guardIdx >= cpIdx {
 		t.Errorf("Makefile mdatagen target must guard both generated_status.go and documentation.md writes with test -f \"$$stage/documentation.md\" before copying either file")
+	}
+}
+
+var dedupOrderByClauseRE = regexp.MustCompile(`(?s)ORDER BY\s+(.*?)\s*\)\s*=\s*1`)
+
+func normalizeSQLClause(s string) string {
+	fields := strings.Join(strings.Fields(s), " ")
+	return strings.ReplaceAll(fields, " ,", ",")
+}
+
+// dedupTieOrderingProblems validates that both the "## Deduplication" and
+// "## What is not settled" sections of docs/schema-rationale.md settle the
+// v1.0.0 *_dedup full-tie ordering contract in exact parity with the ORDER BY
+// clauses of schema.SpansDedupViewQuery, schema.LogsDedupViewQuery, and
+// schema.MetricsDedupViewQuery, accurately describe wall-clock
+// receive_time_unix_nano semantics, and reserve the v1.1 (v0.5.0) is_truncated
+// leading tie-breaker.
+func dedupTieOrderingProblems(schemaRationale string) []string {
+	doc := docsNormalizeEOL(schemaRationale)
+	var problems []string
+
+	if strings.Contains(doc, "Today a tie has no deterministic winner") {
+		problems = append(problems, "docs/schema-rationale.md still contains unsettled tie-ordering placeholder \"Today a tie has no deterministic winner\"")
+	}
+
+	var wantOrderSnippets []string
+	for _, view := range []struct {
+		name  string
+		query string
+	}{
+		{name: "otel_spans_dedup", query: schema.SpansDedupViewQuery},
+		{name: "otel_logs_dedup", query: schema.LogsDedupViewQuery},
+		{name: "otel_metrics_dedup", query: schema.MetricsDedupViewQuery},
+	} {
+		m := dedupOrderByClauseRE.FindStringSubmatch(view.query)
+		if m == nil {
+			problems = append(problems, fmt.Sprintf("internal/schema %s query missing ORDER BY clause", view.name))
+			continue
+		}
+		wantOrderBy := normalizeSQLClause(m[1])
+		wantOrderSnippets = append(wantOrderSnippets, fmt.Sprintf("`%s`: `ORDER BY %s`", view.name, wantOrderBy))
+	}
+
+	checkBullet := func(label, bullet string, extraRequired []string) {
+		norm := strings.Join(strings.Fields(bullet), " ")
+		for _, wantSnippet := range wantOrderSnippets {
+			if !strings.Contains(norm, wantSnippet) {
+				problems = append(problems, fmt.Sprintf("docs/schema-rationale.md %s missing %s", label, wantSnippet))
+			}
+		}
+		for _, want := range append([]string{
+			"wall-clock `time.Now().UnixNano()`",
+			"payload-divergent",
+			"`COALESCE(is_truncated, FALSE) ASC`",
+			"`v1.1` (`v0.5.0`)",
+		}, extraRequired...) {
+			if !strings.Contains(norm, want) {
+				problems = append(problems, fmt.Sprintf("docs/schema-rationale.md %s missing %q", label, want))
+			}
+		}
+		for _, forbidden := range []string{
+			"increases monotonically",
+			"increases strictly",
+		} {
+			if strings.Contains(strings.ToLower(norm), forbidden) {
+				problems = append(problems, fmt.Sprintf("docs/schema-rationale.md %s makes inaccurate wall-clock monotonicity claim %q", label, forbidden))
+			}
+		}
+	}
+
+	dedupSection := testsupport.FirstCapture(`(?s)(?:^|\n)## Deduplication\n(.*?)(?:\n## |\z)`, doc)
+	if dedupSection == "" {
+		problems = append(problems, "docs/schema-rationale.md missing \"## Deduplication\" section")
+	} else {
+		dedupBullet := testsupport.FirstCapture(`(?s)(?:^|\n)(- Equal ordering keys can still tie\..*?)(?:\n- |\n### |\z)`, dedupSection)
+		if dedupBullet == "" {
+			problems = append(problems, "docs/schema-rationale.md \"## Deduplication\" section missing tie-ordering bullet")
+		} else {
+			checkBullet("## Deduplication tie-ordering bullet", dedupBullet, nil)
+		}
+	}
+
+	unsettledSection := testsupport.FirstCapture(`(?s)(?:^|\n)## What is not settled\n(.*?)(?:\n## |\z)`, doc)
+	if unsettledSection == "" {
+		problems = append(problems, "docs/schema-rationale.md missing \"## What is not settled\" section")
+	} else {
+		unsettledBullet := testsupport.FirstCapture("(?s)(?:^|\\n)(- \\*\\*Deterministic `\\*_dedup` full-tie ordering\\.\\*\\*.*?)(?:\\n- \\*\\*|\\z)", unsettledSection)
+		if unsettledBullet == "" {
+			problems = append(problems, "docs/schema-rationale.md missing settled \"Deterministic `*_dedup` full-tie ordering\" bullet")
+		} else {
+			checkBullet("## What is not settled tie-ordering bullet", unsettledBullet, []string{"Settled in `v1.0.0`"})
+		}
+	}
+
+	return problems
+}
+
+func TestDocsSchemaRationaleDedupTieOrdering(t *testing.T) {
+	doc := testsupport.ReadRepoText(t, docsSchemaRationaleRelPath)
+	for _, p := range dedupTieOrderingProblems(doc) {
+		t.Error(p)
+	}
+}
+
+func TestDocsSchemaRationaleDedupTieOrderingRejectsMutations(t *testing.T) {
+	base := docsNormalizeEOL(testsupport.ReadRepoText(t, docsSchemaRationaleRelPath))
+	replaceInSection := func(doc, heading, old, repl string) string {
+		idx := strings.Index(doc, heading)
+		if idx < 0 {
+			return doc
+		}
+		return doc[:idx] + strings.Replace(doc[idx:], old, repl, 1)
+	}
+	for _, tc := range []struct {
+		name     string
+		mutate   func(string) string
+		wantSubs string
+	}{
+		{
+			name:   "clean_baseline",
+			mutate: func(s string) string { return s },
+		},
+		{
+			name: "reintroduces_unsettled_placeholder",
+			mutate: func(s string) string {
+				return s + "\nToday a tie has no deterministic winner.\n"
+			},
+			wantSubs: "Today a tie has no deterministic winner",
+		},
+		{
+			name: "drifts_spans_order_by_in_dedup_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## Deduplication\n",
+					"ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_spans_dedup`: `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`",
+		},
+		{
+			name: "drifts_logs_order_by_in_dedup_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## Deduplication\n",
+					"ORDER BY receive_time_unix_nano DESC, receive_time DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`",
+		},
+		{
+			name: "drifts_metrics_order_by_in_dedup_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## Deduplication\n",
+					"`otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`",
+					"`otel_metrics_dedup`: `ORDER BY receive_time DESC`")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`",
+		},
+		{
+			name: "drops_is_truncated_in_dedup_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## Deduplication\n",
+					"COALESCE(is_truncated, FALSE) ASC",
+					"is_truncated DESC")
+			},
+			wantSubs: "## Deduplication tie-ordering bullet missing \"`COALESCE(is_truncated, FALSE) ASC`\"",
+		},
+		{
+			name: "drifts_spans_order_by_in_unsettled_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## What is not settled\n",
+					"ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+			},
+			wantSubs: "## What is not settled tie-ordering bullet missing `otel_spans_dedup`: `ORDER BY end_time_unix_nano DESC, receive_time_unix_nano DESC`",
+		},
+		{
+			name: "drifts_logs_order_by_in_unsettled_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## What is not settled\n",
+					"ORDER BY receive_time_unix_nano DESC, receive_time DESC",
+					"ORDER BY receive_time_unix_nano DESC")
+			},
+			wantSubs: "## What is not settled tie-ordering bullet missing `otel_logs_dedup`: `ORDER BY receive_time_unix_nano DESC, receive_time DESC`",
+		},
+		{
+			name: "drifts_metrics_order_by_in_unsettled_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## What is not settled\n",
+					"`otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`",
+					"`otel_metrics_dedup`: `ORDER BY receive_time DESC`")
+			},
+			wantSubs: "## What is not settled tie-ordering bullet missing `otel_metrics_dedup`: `ORDER BY receive_time_unix_nano DESC`",
+		},
+		{
+			name: "drops_is_truncated_in_unsettled_section",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## What is not settled\n",
+					"COALESCE(is_truncated, FALSE) ASC",
+					"is_truncated DESC")
+			},
+			wantSubs: "## What is not settled tie-ordering bullet missing \"`COALESCE(is_truncated, FALSE) ASC`\"",
+		},
+		{
+			name: "reintroduces_false_monotonicity_claim",
+			mutate: func(s string) string {
+				return replaceInSection(s, "## What is not settled\n",
+					"ordinarily advances across backoff retries",
+					"increases strictly across backoff retries")
+			},
+			wantSubs: "inaccurate wall-clock monotonicity claim \"increases strictly\"",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := tc.mutate(base)
+			if tc.wantSubs != "" && mutated == base {
+				t.Fatalf("mutation %s did not modify %s", tc.name, docsSchemaRationaleRelPath)
+			}
+			problems := dedupTieOrderingProblems(mutated)
+			if tc.wantSubs == "" {
+				for _, p := range problems {
+					t.Errorf("valid baseline rejected: %s", p)
+				}
+				return
+			}
+			if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, tc.wantSubs) }) {
+				t.Fatalf("expected problem containing %q, got %v", tc.wantSubs, problems)
+			}
+		})
 	}
 }
