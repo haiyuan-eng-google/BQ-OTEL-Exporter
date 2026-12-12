@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -23,21 +24,27 @@ import (
 )
 
 const (
-	defaultTargetURL     = "http://127.0.0.1:13133/"
-	defaultProbeTimeout  = 3 * time.Second
-	maxCAFileBytes       = 1 << 20
-	maxDrainResponseBody = 4096
+	defaultTargetURL    = "http://127.0.0.1:13133/"
+	defaultProbeTimeout = 3 * time.Second
+	maxCAFileBytes      = 1 << 20
 
 	envTimeout  = "HEALTHCHECK_TIMEOUT"
 	envCAFile   = "HEALTHCHECK_CA_FILE"
 	envInsecure = "HEALTHCHECK_INSECURE"
 )
 
+type ipAddrResolver interface {
+	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
+}
+
+type dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
 type probeOptions struct {
 	target   string
 	timeout  time.Duration
 	caFile   string
 	insecure bool
+	resolver ipAddrResolver
 }
 
 func main() {
@@ -45,6 +52,9 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	opts, err := parseConfig(args, getenv, stderr)
 	if err != nil {
 		if !errors.Is(err, flag.ErrHelp) {
@@ -63,12 +73,12 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() {
-		_, _ = fmt.Fprintf(stderr, "usage: healthcheck [--timeout duration] [--ca-file path] [--insecure] [url]\n")
-		fs.PrintDefaults()
+	if stderr == nil {
+		stderr = io.Discard
 	}
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 
 	var (
 		timeoutFlag  = defaultProbeTimeout
@@ -76,10 +86,15 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 		insecureFlag bool
 	)
 	fs.DurationVar(&timeoutFlag, "timeout", defaultProbeTimeout, "probe timeout duration (env: HEALTHCHECK_TIMEOUT)")
-	fs.StringVar(&caFileFlag, "ca-file", "", "PEM CA certificate bundle for HTTPS probes (env: HEALTHCHECK_CA_FILE)")
+	fs.StringVar(&caFileFlag, "ca-file", "", "PEM CA certificate bundle appended to system roots for HTTPS probes (env: HEALTHCHECK_CA_FILE)")
 	fs.BoolVar(&insecureFlag, "insecure", false, "skip TLS verification on loopback targets only (env: HEALTHCHECK_INSECURE)")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(stderr)
+			_, _ = fmt.Fprintf(stderr, "usage: healthcheck [--timeout duration] [--ca-file path] [--insecure] [url]\n")
+			fs.PrintDefaults()
+		}
 		return probeOptions{}, err
 	}
 	pos := fs.Args()
@@ -129,6 +144,10 @@ func parseConfig(args []string, getenv func(string) string, stderr io.Writer) (p
 		}
 	}
 
+	if opts.caFile != "" && opts.insecure {
+		return probeOptions{}, errors.New("cannot combine --ca-file (or HEALTHCHECK_CA_FILE) with --insecure (or HEALTHCHECK_INSECURE=true)")
+	}
+
 	return opts, nil
 }
 
@@ -165,13 +184,10 @@ func isLoopbackHost(host string) bool {
 }
 
 func loadCACertPool(path string) (*x509.CertPool, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("stat CA file %q: %w", path, err)
-	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("CA file %q is a directory", path)
-	}
+	return loadCACertPoolWithBase(path, x509.SystemCertPool)
+}
+
+func loadCACertPoolWithBase(path string, basePoolFn func() (*x509.CertPool, error)) (*x509.CertPool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening CA file %q: %w", path, err)
@@ -179,6 +195,16 @@ func loadCACertPool(path string) (*x509.CertPool, error) {
 	defer func() {
 		_ = f.Close()
 	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat CA file %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("CA file %q is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA file %q is not a regular file", path)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxCAFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading CA file %q: %w", path, err)
@@ -186,11 +212,106 @@ func loadCACertPool(path string) (*x509.CertPool, error) {
 	if len(data) > maxCAFileBytes {
 		return nil, fmt.Errorf("CA file %q exceeds maximum size of %d bytes", path, maxCAFileBytes)
 	}
-	pool := x509.NewCertPool()
+	var pool *x509.CertPool
+	if basePoolFn != nil {
+		pool, err = basePoolFn()
+		if err != nil {
+			pool = nil
+		}
+	}
+	if pool == nil {
+		pool = x509.NewCertPool()
+	}
 	if !pool.AppendCertsFromPEM(data) {
 		return nil, fmt.Errorf("CA file %q contains no valid PEM certificates", path)
 	}
 	return pool, nil
+}
+
+func newLoopbackDialContext(resolver ipAddrResolver, dialFn dialContextFunc) dialContextFunc {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	if dialFn == nil {
+		dialFn = (&net.Dialer{}).DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
+		}
+		if parsed, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if parsed.Zone() != "" || !parsed.Unmap().IsLoopback() {
+				return nil, fmt.Errorf("refusing insecure dial to non-loopback address %q", host)
+			}
+			return dialFn(ctx, network, net.JoinHostPort(parsed.Unmap().String(), port))
+		}
+		if !isLoopbackHost(host) {
+			return nil, fmt.Errorf("refusing insecure dial to non-loopback host %q", host)
+		}
+		ips, err := resolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("resolving loopback host %q: %w", host, err)
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("resolving loopback host %q returned no addresses", host)
+		}
+		verified := make([]string, 0, len(ips))
+		seen := make(map[string]struct{}, len(ips))
+		for _, ipAddr := range ips {
+			if ipAddr.Zone != "" {
+				return nil, fmt.Errorf("refusing insecure dial: %q resolved to zoned address %q", host, ipAddr.String())
+			}
+			parsed, ok := netip.AddrFromSlice(ipAddr.IP)
+			if !ok || !parsed.Unmap().IsLoopback() {
+				return nil, fmt.Errorf("refusing insecure dial: %q resolved to non-loopback address %q", host, ipAddr.IP.String())
+			}
+			ipStr := parsed.Unmap().String()
+			if _, dup := seen[ipStr]; !dup {
+				seen[ipStr] = struct{}{}
+				verified = append(verified, ipStr)
+			}
+		}
+		var lastErr error
+		for _, ipStr := range verified {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			conn, err := dialFn(ctx, network, net.JoinHostPort(ipStr, port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}
+}
+
+func buildTransport(opts probeOptions) (*http.Transport, error) {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if opts.caFile != "" {
+		pool, err := loadCACertPool(opts.caFile)
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if opts.insecure {
+		tlsCfg.InsecureSkipVerify = true
+	}
+
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		ForceAttemptHTTP2: true,
+		TLSClientConfig:   tlsCfg,
+	}
+	if opts.insecure {
+		dialer := &net.Dialer{Timeout: opts.timeout}
+		transport.DialContext = newLoopbackDialContext(opts.resolver, dialer.DialContext)
+	}
+	return transport, nil
 }
 
 func probe(parent context.Context, target string, timeout time.Duration) error {
@@ -204,6 +325,9 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	if opts.timeout <= 0 {
 		return fmt.Errorf("invalid healthcheck timeout %v: must be positive", opts.timeout)
 	}
+	if opts.caFile != "" && opts.insecure {
+		return errors.New("cannot combine --ca-file with --insecure")
+	}
 	u, err := validateTargetURL(opts.target)
 	if err != nil {
 		return err
@@ -212,22 +336,11 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 		return fmt.Errorf("insecure TLS skip-verify is only allowed for loopback hosts, got %q", u.Hostname())
 	}
 
-	var tlsCfg *tls.Config
-	if opts.caFile != "" || opts.insecure {
-		tlsCfg = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		}
-		if opts.caFile != "" {
-			pool, err := loadCACertPool(opts.caFile)
-			if err != nil {
-				return err
-			}
-			tlsCfg.RootCAs = pool
-		}
-		if opts.insecure {
-			tlsCfg.InsecureSkipVerify = true
-		}
+	transport, err := buildTransport(opts)
+	if err != nil {
+		return err
 	}
+	defer transport.CloseIdleConnections()
 
 	redactedTarget := u.Redacted()
 
@@ -238,11 +351,6 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 	if err != nil {
 		return fmt.Errorf("building healthcheck request: %w", err)
 	}
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		TLSClientConfig:   tlsCfg,
-	}
-	defer transport.CloseIdleConnections()
 
 	client := &http.Client{
 		Timeout:   opts.timeout,
@@ -256,7 +364,6 @@ func probeWithOptions(parent context.Context, opts probeOptions) error {
 		return fmt.Errorf("probing %s: %w", redactedTarget, err)
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainResponseBody))
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {

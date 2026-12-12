@@ -6,12 +6,24 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -75,6 +87,52 @@ func mapGetenv(env map[string]string) func(string) string {
 	}
 }
 
+func generateTestCA(t *testing.T, commonName string) (*x509.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(%s): %v", commonName, err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			CommonName: commonName,
+		},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate(%s): %v", commonName, err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("ParseCertificate(%s): %v", commonName, err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "CERTIFICATE",
+		Bytes: der,
+	})
+	return cert, pemBytes
+}
+
+type stubResolver struct {
+	ips   []net.IPAddr
+	err   error
+	calls atomic.Int32
+}
+
+func (s *stubResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr, error) {
+	s.calls.Add(1)
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.ips, nil
+}
+
 func writeServerCertPEM(t *testing.T, srv *httptest.Server) string {
 	t.Helper()
 	cert := srv.Certificate()
@@ -123,19 +181,33 @@ func TestParseConfigFlagsEnvAndPositionalCompatibility(t *testing.T) {
 		}
 	})
 
-	t.Run("env_fallbacks_applied", func(t *testing.T) {
+	t.Run("env_fallbacks_ca_file_and_timeout_applied", func(t *testing.T) {
+		var stderr bytes.Buffer
+		env := map[string]string{
+			envTimeout: "5s",
+			envCAFile:  "/etc/certs/ca.pem",
+		}
+		opts, err := parseConfig([]string{"https://127.0.0.1:13133/"}, mapGetenv(env), &stderr)
+		if err != nil {
+			t.Fatalf("parseConfig(env ca-file) error = %v", err)
+		}
+		if opts.timeout != 5*time.Second || opts.caFile != "/etc/certs/ca.pem" || opts.insecure {
+			t.Fatalf("parseConfig(env ca-file) = %+v, want timeout=5s caFile=/etc/certs/ca.pem insecure=false", opts)
+		}
+	})
+
+	t.Run("env_fallbacks_insecure_and_timeout_applied", func(t *testing.T) {
 		var stderr bytes.Buffer
 		env := map[string]string{
 			envTimeout:  "5s",
-			envCAFile:   "/etc/certs/ca.pem",
 			envInsecure: "true",
 		}
 		opts, err := parseConfig([]string{"https://127.0.0.1:13133/"}, mapGetenv(env), &stderr)
 		if err != nil {
-			t.Fatalf("parseConfig(env) error = %v", err)
+			t.Fatalf("parseConfig(env insecure) error = %v", err)
 		}
-		if opts.timeout != 5*time.Second || opts.caFile != "/etc/certs/ca.pem" || !opts.insecure {
-			t.Fatalf("parseConfig(env) = %+v, want timeout=5s caFile=/etc/certs/ca.pem insecure=true", opts)
+		if opts.timeout != 5*time.Second || opts.caFile != "" || !opts.insecure {
+			t.Fatalf("parseConfig(env insecure) = %+v, want timeout=5s caFile=\"\" insecure=true", opts)
 		}
 	})
 
@@ -156,6 +228,20 @@ func TestParseConfigFlagsEnvAndPositionalCompatibility(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit_empty_ca_file_flag_overrides_env_for_insecure", func(t *testing.T) {
+		var stderr bytes.Buffer
+		env := map[string]string{
+			envCAFile: "/env/ca.pem",
+		}
+		opts, err := parseConfig([]string{"--ca-file=", "--insecure", "https://127.0.0.1:13133/"}, mapGetenv(env), &stderr)
+		if err != nil {
+			t.Fatalf("parseConfig(--ca-file= --insecure) error = %v", err)
+		}
+		if opts.caFile != "" || !opts.insecure {
+			t.Fatalf("parseConfig(--ca-file= --insecure) = %+v, want caFile=\"\" insecure=true", opts)
+		}
+	})
+
 	t.Run("invalid_args_and_env_rejected", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -169,6 +255,10 @@ func TestParseConfigFlagsEnvAndPositionalCompatibility(t *testing.T) {
 			{name: "invalid_timeout_env", env: map[string]string{envTimeout: "bogus"}},
 			{name: "non_positive_timeout_env", env: map[string]string{envTimeout: "0s"}},
 			{name: "invalid_insecure_env", env: map[string]string{envInsecure: "maybe"}},
+			{name: "ca_file_and_insecure_flags", args: []string{"--ca-file=/a.pem", "--insecure"}},
+			{name: "ca_file_and_insecure_env", env: map[string]string{envCAFile: "/a.pem", envInsecure: "true"}},
+			{name: "ca_file_flag_and_insecure_env", args: []string{"--ca-file=/a.pem"}, env: map[string]string{envInsecure: "true"}},
+			{name: "ca_file_env_and_insecure_flag", args: []string{"--insecure"}, env: map[string]string{envCAFile: "/a.pem"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -291,7 +381,7 @@ func TestRunTLSAndTimeoutAndSecurityGuards(t *testing.T) {
 			path    string
 			wantSub string
 		}{
-			{name: "missing", path: filepath.Join(tmp, "missing.pem"), wantSub: "stat CA file"},
+			{name: "missing", path: filepath.Join(tmp, "missing.pem"), wantSub: "opening CA file"},
 			{name: "directory", path: tmp, wantSub: "is a directory"},
 			{name: "invalid_pem", path: badPEM, wantSub: "no valid PEM certificates"},
 			{name: "oversized", path: oversized, wantSub: "exceeds maximum size"},
@@ -344,6 +434,469 @@ func TestRunTLSAndTimeoutAndSecurityGuards(t *testing.T) {
 			if _, err := validateTargetURL(bad); err == nil {
 				t.Errorf("validateTargetURL(%q) = nil, want error", bad)
 			}
+		}
+	})
+
+	t.Run("https_with_wrong_ca_file_fails", func(t *testing.T) {
+		_, wrongCAPEM := generateTestCA(t, "Unrelated Root CA")
+		wrongCAPath := filepath.Join(t.TempDir(), "wrong-ca.pem")
+		if err := os.WriteFile(wrongCAPath, wrongCAPEM, 0o600); err != nil {
+			t.Fatalf("WriteFile(wrong-ca.pem): %v", err)
+		}
+
+		var stderr bytes.Buffer
+		if code := run(context.Background(), []string{"--ca-file", wrongCAPath, tlsSrv.URL}, mapGetenv(nil), &stderr); code != 1 {
+			t.Fatalf("run(wrong --ca-file) = %d (stderr=%q), want 1", code, stderr.String())
+		}
+	})
+
+	t.Run("ca_file_and_insecure_rejected_with_exit_code_2", func(t *testing.T) {
+		cases := []struct {
+			name string
+			args []string
+			env  map[string]string
+		}{
+			{name: "both_flags", args: []string{"--ca-file", caPath, "--insecure", tlsSrv.URL}},
+			{name: "both_env", args: []string{tlsSrv.URL}, env: map[string]string{envCAFile: caPath, envInsecure: "true"}},
+			{name: "flag_ca_env_insecure", args: []string{"--ca-file", caPath, tlsSrv.URL}, env: map[string]string{envInsecure: "true"}},
+			{name: "env_ca_flag_insecure", args: []string{"--insecure", tlsSrv.URL}, env: map[string]string{envCAFile: caPath}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var stderr bytes.Buffer
+				code := run(context.Background(), tc.args, mapGetenv(tc.env), &stderr)
+				if code != 2 {
+					t.Fatalf("run(%s) = %d (stderr=%q), want 2", tc.name, code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "--ca-file") || !strings.Contains(stderr.String(), "--insecure") {
+					t.Errorf("run(%s) stderr = %q, want diagnostic naming --ca-file and --insecure", tc.name, stderr.String())
+				}
+			})
+		}
+
+		if err := probeWithOptions(context.Background(), probeOptions{
+			target:   tlsSrv.URL,
+			timeout:  time.Second,
+			caFile:   caPath,
+			insecure: true,
+		}); err == nil {
+			t.Fatal("probeWithOptions(caFile + insecure) = nil, want error")
+		}
+	})
+
+	t.Run("https_localhost_with_insecure_succeeds", func(t *testing.T) {
+		u, err := url.Parse(tlsSrv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tlsSrv.URL, err)
+		}
+		localhostURL := "https://localhost:" + u.Port() + "/"
+		var stderr bytes.Buffer
+		if code := run(context.Background(), []string{"--insecure", localhostURL}, mapGetenv(nil), &stderr); code != 0 {
+			t.Fatalf("run(--insecure %s) = %d (stderr=%q), want 0", localhostURL, code, stderr.String())
+		}
+	})
+
+	t.Run("https_ipv6_loopback_with_insecure_succeeds", func(t *testing.T) {
+		ln, err := net.Listen("tcp6", "[::1]:0")
+		if err != nil {
+			t.Skipf("IPv6 loopback unavailable: %v", err)
+		}
+		ipv6Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		ipv6Srv.Listener = ln
+		ipv6Srv.StartTLS()
+		t.Cleanup(ipv6Srv.Close)
+
+		var stderr bytes.Buffer
+		if code := run(context.Background(), []string{"--insecure", ipv6Srv.URL}, mapGetenv(nil), &stderr); code != 0 {
+			t.Fatalf("run(--insecure %s) = %d (stderr=%q), want 0", ipv6Srv.URL, code, stderr.String())
+		}
+	})
+
+	t.Run("flag_parse_error_printed_once", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{"--unknown-flag"}, mapGetenv(nil), &stderr)
+		if code != 2 {
+			t.Fatalf("run(--unknown-flag) = %d, want 2", code)
+		}
+		if got := strings.Count(stderr.String(), "flag provided but not defined"); got != 1 {
+			t.Fatalf("flag parse error printed %d times in %q, want 1", got, stderr.String())
+		}
+	})
+
+	t.Run("help_prints_usage_once_with_system_roots_help_text", func(t *testing.T) {
+		var stderr bytes.Buffer
+		code := run(context.Background(), []string{"--help"}, mapGetenv(nil), &stderr)
+		if code != 2 {
+			t.Fatalf("run(--help) = %d, want 2", code)
+		}
+		out := stderr.String()
+		if got := strings.Count(out, "usage: healthcheck"); got != 1 {
+			t.Fatalf("usage printed %d times in %q, want 1", got, out)
+		}
+		if !strings.Contains(out, "appended to system roots") {
+			t.Errorf("help text missing system roots append semantics: %q", out)
+		}
+		if strings.Contains(out, "help requested") {
+			t.Errorf("help output unexpectedly printed flag.ErrHelp: %q", out)
+		}
+	})
+
+	t.Run("slow_response_body_does_not_delay_healthy_probe", func(t *testing.T) {
+		release := make(chan struct{})
+		slowBodySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}))
+		t.Cleanup(func() {
+			close(release)
+			slowBodySrv.Close()
+		})
+
+		var stderr bytes.Buffer
+		start := time.Now()
+		code := run(context.Background(), []string{"--timeout=2s", slowBodySrv.URL}, mapGetenv(nil), &stderr)
+		elapsed := time.Since(start)
+		if code != 0 {
+			t.Fatalf("run(slow body) = %d (stderr=%q), want 0", code, stderr.String())
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("run(slow body) took %v, want prompt return without draining body", elapsed)
+		}
+	})
+}
+
+func TestLoadCACertPoolAppendAndFallback(t *testing.T) {
+	caA, caAPEM := generateTestCA(t, "Test Root CA A")
+	caB, caBPEM := generateTestCA(t, "Test Root CA B")
+	caC, _ := generateTestCA(t, "Test Root CA C")
+
+	tmp := t.TempDir()
+	caBPath := filepath.Join(tmp, "ca-b.pem")
+	if err := os.WriteFile(caBPath, caBPEM, 0o600); err != nil {
+		t.Fatalf("WriteFile(ca-b.pem): %v", err)
+	}
+
+	t.Run("appends_custom_ca_to_base_pool", func(t *testing.T) {
+		pool, err := loadCACertPoolWithBase(caBPath, func() (*x509.CertPool, error) {
+			base := x509.NewCertPool()
+			base.AppendCertsFromPEM(caAPEM)
+			return base, nil
+		})
+		if err != nil {
+			t.Fatalf("loadCACertPoolWithBase() error = %v", err)
+		}
+		if _, err := caA.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+			t.Errorf("base pool CA A failed verification after append: %v", err)
+		}
+		if _, err := caB.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+			t.Errorf("appended CA B failed verification: %v", err)
+		}
+		if _, err := caC.Verify(x509.VerifyOptions{Roots: pool}); err == nil {
+			t.Errorf("unrelated CA C unexpectedly verified against pool")
+		}
+	})
+
+	t.Run("fallback_to_empty_pool_on_base_error", func(t *testing.T) {
+		pool, err := loadCACertPoolWithBase(caBPath, func() (*x509.CertPool, error) {
+			return nil, errors.New("system cert pool unavailable")
+		})
+		if err != nil {
+			t.Fatalf("loadCACertPoolWithBase(err) error = %v", err)
+		}
+		if _, err := caB.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+			t.Errorf("appended CA B failed verification after fallback: %v", err)
+		}
+		if _, err := caA.Verify(x509.VerifyOptions{Roots: pool}); err == nil {
+			t.Errorf("unrelated CA A unexpectedly verified after fallback")
+		}
+	})
+
+	t.Run("fallback_to_empty_pool_on_nil_base", func(t *testing.T) {
+		pool, err := loadCACertPoolWithBase(caBPath, func() (*x509.CertPool, error) {
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatalf("loadCACertPoolWithBase(nil) error = %v", err)
+		}
+		if _, err := caB.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+			t.Errorf("appended CA B failed verification after nil fallback: %v", err)
+		}
+	})
+
+	t.Run("default_loader_uses_system_pool_and_appends", func(t *testing.T) {
+		pool, err := loadCACertPool(caBPath)
+		if err != nil {
+			t.Fatalf("loadCACertPool() error = %v", err)
+		}
+		if _, err := caB.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+			t.Errorf("appended CA B failed verification: %v", err)
+		}
+		if _, err := caC.Verify(x509.VerifyOptions{Roots: pool}); err == nil {
+			t.Errorf("unrelated CA C unexpectedly verified")
+		}
+		if sysPool, sysErr := x509.SystemCertPool(); sysErr == nil && sysPool != nil && !sysPool.Equal(x509.NewCertPool()) {
+			onlyCustom := x509.NewCertPool()
+			onlyCustom.AppendCertsFromPEM(caBPEM)
+			if pool.Equal(onlyCustom) {
+				t.Errorf("loadCACertPool() replaced system roots instead of appending to them")
+			}
+		}
+	})
+
+	t.Run("symlink_to_regular_file_succeeds", func(t *testing.T) {
+		linkPath := filepath.Join(tmp, "ca-link.pem")
+		if err := os.Symlink(caBPath, linkPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		pool, err := loadCACertPoolWithBase(linkPath, func() (*x509.CertPool, error) {
+			return x509.NewCertPool(), nil
+		})
+		if err != nil {
+			t.Fatalf("loadCACertPoolWithBase(symlink) error = %v", err)
+		}
+		if _, err := caB.Verify(x509.VerifyOptions{Roots: pool}); err != nil {
+			t.Errorf("CA B via symlink failed verification: %v", err)
+		}
+	})
+
+	t.Run("non_regular_file_rejected", func(t *testing.T) {
+		info, err := os.Stat("/dev/null")
+		if err != nil || info.Mode().IsRegular() {
+			t.Skip("/dev/null unavailable as non-regular device")
+		}
+		if _, err := loadCACertPool("/dev/null"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("loadCACertPool(/dev/null) = %v, want non-regular file error", err)
+		}
+	})
+}
+
+func TestLoopbackDialContextAndInsecureResolution(t *testing.T) {
+	t.Run("rejects_non_loopback_and_mixed_and_empty_and_error_resolutions", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			addr    string
+			res     *stubResolver
+			wantSub string
+		}{
+			{
+				name:    "single_non_loopback",
+				addr:    "localhost:8443",
+				res:     &stubResolver{ips: []net.IPAddr{{IP: net.ParseIP("198.51.100.10")}}},
+				wantSub: "non-loopback",
+			},
+			{
+				name: "mixed_loopback_and_non_loopback",
+				addr: "localhost:8443",
+				res: &stubResolver{ips: []net.IPAddr{
+					{IP: net.ParseIP("127.0.0.1")},
+					{IP: net.ParseIP("198.51.100.10")},
+				}},
+				wantSub: "non-loopback",
+			},
+			{
+				name:    "zoned_loopback",
+				addr:    "localhost:8443",
+				res:     &stubResolver{ips: []net.IPAddr{{IP: net.ParseIP("::1"), Zone: "lo"}}},
+				wantSub: "zoned",
+			},
+			{
+				name:    "empty_resolution",
+				addr:    "localhost:8443",
+				res:     &stubResolver{ips: nil},
+				wantSub: "no addresses",
+			},
+			{
+				name:    "resolution_error",
+				addr:    "localhost:8443",
+				res:     &stubResolver{err: errors.New("dns failure")},
+				wantSub: "dns failure",
+			},
+			{
+				name:    "non_loopback_ip_literal",
+				addr:    "198.51.100.10:8443",
+				res:     &stubResolver{},
+				wantSub: "non-loopback",
+			},
+			{
+				name:    "non_loopback_hostname",
+				addr:    "example.com:8443",
+				res:     &stubResolver{},
+				wantSub: "non-loopback",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var dialCalls atomic.Int32
+				dialFn := func(context.Context, string, string) (net.Conn, error) {
+					dialCalls.Add(1)
+					return nil, errors.New("unexpected dial")
+				}
+				dc := newLoopbackDialContext(tc.res, dialFn)
+				conn, err := dc(context.Background(), "tcp", tc.addr)
+				if conn != nil {
+					_ = conn.Close()
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("DialContext(%s) = %v, want error containing %q", tc.addr, err, tc.wantSub)
+				}
+				if dialCalls.Load() != 0 {
+					t.Fatalf("DialContext(%s) attempted %d dials, want 0", tc.addr, dialCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("dials_only_verified_loopback_ips_with_dual_stack_fallback", func(t *testing.T) {
+		res := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		var dialed []string
+		dialFn := func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialed = append(dialed, addr)
+			if addr == "127.0.0.1:8443" {
+				c1, c2 := net.Pipe()
+				_ = c2.Close()
+				return c1, nil
+			}
+			return nil, errors.New("connection refused")
+		}
+		dc := newLoopbackDialContext(res, dialFn)
+		conn, err := dc(context.Background(), "tcp", "localhost:8443")
+		if err != nil {
+			t.Fatalf("DialContext(localhost) error = %v", err)
+		}
+		_ = conn.Close()
+		want := []string{"[::1]:8443", "127.0.0.1:8443"}
+		if !reflect.DeepEqual(dialed, want) {
+			t.Fatalf("dialed addresses = %v, want %v", dialed, want)
+		}
+	})
+
+	t.Run("probeWithOptions_wires_loopback_dial_context_and_blocks_non_loopback_localhost", func(t *testing.T) {
+		var hits atomic.Int32
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(tlsSrv.Close)
+
+		u, err := url.Parse(tlsSrv.URL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", tlsSrv.URL, err)
+		}
+		localhostURL := "https://localhost:" + u.Port() + "/"
+
+		poisonedResolver := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("127.0.0.1")},
+				{IP: net.ParseIP("203.0.113.5")},
+			},
+		}
+		err = probeWithOptions(context.Background(), probeOptions{
+			target:   localhostURL,
+			timeout:  time.Second,
+			insecure: true,
+			resolver: poisonedResolver,
+		})
+		if err == nil || !strings.Contains(err.Error(), "non-loopback") {
+			t.Fatalf("probeWithOptions(poisoned localhost) = %v, want non-loopback error", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("server received %d hits on poisoned localhost, want 0", hits.Load())
+		}
+
+		dualStackResolver := &stubResolver{
+			ips: []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			},
+		}
+		if err := probeWithOptions(context.Background(), probeOptions{
+			target:   localhostURL,
+			timeout:  time.Second,
+			insecure: true,
+			resolver: dualStackResolver,
+		}); err != nil {
+			t.Fatalf("probeWithOptions(dual-stack localhost) = %v, want nil", err)
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("server received %d hits, want 1", hits.Load())
+		}
+	})
+}
+
+func TestDefaultTransportTLS12Floor(t *testing.T) {
+	t.Run("default_https_transport_sets_tls12_floor_and_http2", func(t *testing.T) {
+		tr, err := buildTransport(probeOptions{
+			target:  "https://127.0.0.1:13133/",
+			timeout: time.Second,
+		})
+		if err != nil {
+			t.Fatalf("buildTransport(default) error = %v", err)
+		}
+		if tr.TLSClientConfig == nil {
+			t.Fatal("default transport TLSClientConfig = nil, want non-nil with MinVersion TLS 1.2")
+		}
+		if tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Errorf("default transport MinVersion = %#x, want %#x (TLS 1.2)", tr.TLSClientConfig.MinVersion, tls.VersionTLS12)
+		}
+		if tr.TLSClientConfig.InsecureSkipVerify {
+			t.Error("default transport InsecureSkipVerify = true, want false")
+		}
+		if tr.TLSClientConfig.RootCAs != nil {
+			t.Error("default transport RootCAs != nil, want nil (system roots)")
+		}
+		if !tr.DisableKeepAlives {
+			t.Error("default transport DisableKeepAlives = false, want true")
+		}
+		if !tr.ForceAttemptHTTP2 {
+			t.Error("default transport ForceAttemptHTTP2 = false, want true")
+		}
+	})
+
+	t.Run("tls11_only_server_rejected_across_default_ca_and_insecure_paths", func(t *testing.T) {
+		tls11Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		tls11Srv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS10,
+			MaxVersion: tls.VersionTLS11,
+		}
+		tls11Srv.StartTLS()
+		t.Cleanup(tls11Srv.Close)
+		caPath := writeServerCertPEM(t, tls11Srv)
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "default_https", args: []string{tls11Srv.URL}},
+			{name: "ca_file", args: []string{"--ca-file", caPath, tls11Srv.URL}},
+			{name: "insecure", args: []string{"--insecure", tls11Srv.URL}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var stderr bytes.Buffer
+				code := run(context.Background(), tc.args, mapGetenv(nil), &stderr)
+				if code != 1 {
+					t.Fatalf("run(%s against TLS 1.1) = %d (stderr=%q), want 1", tc.name, code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), "protocol version") {
+					t.Errorf("run(%s against TLS 1.1) stderr = %q, want protocol version error", tc.name, stderr.String())
+				}
+			})
 		}
 	})
 }
