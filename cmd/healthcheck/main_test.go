@@ -572,6 +572,37 @@ func TestRunTLSAndTimeoutAndSecurityGuards(t *testing.T) {
 			t.Fatalf("run(slow body) took %v, want prompt return without draining body", elapsed)
 		}
 	})
+
+	t.Run("https_negotiates_http2_for_ca_file_and_insecure", func(t *testing.T) {
+		var gotProtoMajor atomic.Int32
+		h2Srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotProtoMajor.Store(int32(r.ProtoMajor))
+			w.WriteHeader(http.StatusOK)
+		}))
+		h2Srv.EnableHTTP2 = true
+		h2Srv.StartTLS()
+		t.Cleanup(h2Srv.Close)
+		h2CAPath := writeServerCertPEM(t, h2Srv)
+
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "ca_file", args: []string{"--ca-file", h2CAPath, h2Srv.URL}},
+			{name: "insecure", args: []string{"--insecure", h2Srv.URL}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				gotProtoMajor.Store(0)
+				var stderr bytes.Buffer
+				if code := run(context.Background(), tc.args, mapGetenv(nil), &stderr); code != 0 {
+					t.Fatalf("run(%s HTTP/2) = %d (stderr=%q), want 0", tc.name, code, stderr.String())
+				}
+				if got := gotProtoMajor.Load(); got != 2 {
+					t.Fatalf("run(%s HTTP/2) negotiated HTTP/%d, want HTTP/2", tc.name, got)
+				}
+			})
+		}
+	})
 }
 
 func TestLoadCACertPoolAppendAndFallback(t *testing.T) {

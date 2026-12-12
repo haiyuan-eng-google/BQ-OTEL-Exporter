@@ -188,7 +188,7 @@ func loadCACertPool(path string) (*x509.CertPool, error) {
 }
 
 func loadCACertPoolWithBase(path string, basePoolFn func() (*x509.CertPool, error)) (*x509.CertPool, error) {
-	f, err := os.Open(path)
+	f, err := openCAFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("opening CA file %q: %w", path, err)
 	}
