@@ -188,12 +188,14 @@ func newSignalExporter(
 		}
 	}
 	if cfg.Redaction.Enabled {
-		rd, err := redact.New(cfg.Redaction.toRedact(func(matchType string, n int) {
+		rc := cfg.Redaction.toRedact(func(matchType string, n int) {
 			if se.tel == nil {
 				return
 			}
 			se.tel.RecordRedactedValues(context.Background(), signal, matchType, int64(n))
-		}))
+		})
+		rc.MaxNestingDepth = cfg.Limits.MaxNestingDepth
+		rd, err := redact.New(rc)
 		if err != nil {
 			// Validate rejects every input that can get here, so this is a
 			// programming error; fail start rather than export cleartext.

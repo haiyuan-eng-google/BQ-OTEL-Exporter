@@ -5,6 +5,7 @@ package bigqueryexporter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -20,7 +21,11 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/protoenc"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/testfakes/bqfake"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/transform"
 )
 
 func TestZeroContentLeakageRedactionCanary(t *testing.T) {
@@ -168,4 +173,136 @@ func TestZeroContentLeakageRedactionCanary(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestSignalExporterThreadsLimitsMaxNestingDepthToRedactor(t *testing.T) {
+	cfg := validConfig()
+	cfg.Redaction.Enabled = true
+	cfg.Redaction.BlockedValuePatterns = []string{`sk-live-[a-z0-9-]+`}
+	cfg.Limits.MaxNestingDepth = 5
+	se := newSignalExporter(component.TelemetrySettings{Logger: zap.NewNop()}, cfg, cfg.Traces.Table, schema.SpansTableSchema())
+	if se.startErr != nil {
+		t.Fatalf("newSignalExporter startErr = %v", se.startErr)
+	}
+	if se.opts.Redactor == nil {
+		t.Fatal("expected non-nil Redactor when redaction.enabled is true")
+	}
+	if got := se.opts.Redactor.MaxNestingDepth(); got != 5 {
+		t.Fatalf("Redactor.MaxNestingDepth() = %d, want 5 (from limits.max_nesting_depth)", got)
+	}
+
+	// Verify end-to-end streaming encoding rejects depth=2000 with
+	// ReasonNestingDepth and quarantines fail-closed: plant a deep leaf that
+	// matches NO blocked key and NO value pattern so only the depth cap can
+	// scrub it, and verify raw_payload contains neither that leaf nor > Max+1
+	// nesting levels.
+	enc, err := protoenc.New(schema.SpansTableSchema())
+	if err != nil {
+		t.Fatalf("protoenc.New: %v", err)
+	}
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "svc")
+	sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	sp.SetTraceID(pcommon.TraceID([16]byte{1}))
+	sp.SetSpanID(pcommon.SpanID([8]byte{1}))
+	sp.SetStartTimestamp(pcommon.Timestamp(1_700_000_000_000_000_000))
+	sp.SetEndTimestamp(pcommon.Timestamp(1_700_000_000_001_000_000))
+	cur := sp.Attributes().PutEmpty("deep")
+	for range 1999 {
+		cur = cur.SetEmptyMap().PutEmpty("k")
+	}
+	const deepLeaf = "unpatterned-stream-depth-2000-sentinel"
+	cur.SetStr(deepLeaf)
+
+	encoded, kept, rejects, drops := transform.StreamSpanRows(td, se.opts, cfg.Write.MaxRowBytes, enc)
+	if len(encoded) != 0 || len(kept) != 0 || len(drops) != 0 || len(rejects) != 1 || rejects[0].Reason != transform.ReasonNestingDepth {
+		t.Fatalf("StreamSpanRows = (encoded=%d kept=%d drops=%d rejects=%+v), want 1 ReasonNestingDepth rejection",
+			len(encoded), len(kept), len(drops), rejects)
+	}
+	qRows := transform.SpanQuarantineRows(td, []transform.QuarantineEntry{{Rejection: rejects[0]}}, se.opts)
+	if len(qRows) != 1 {
+		t.Fatalf("SpanQuarantineRows = %d, want 1", len(qRows))
+	}
+	payload, ok := qRows[0]["raw_payload"].(string)
+	if !ok || payload == "" {
+		t.Fatalf("quarantine row missing raw_payload: %#v", qRows[0])
+	}
+	if strings.Contains(payload, deepLeaf) {
+		t.Fatalf("quarantine raw_payload leaked unpatterned deep leaf: %s", payload)
+	}
+	if !strings.Contains(payload, redact.DefaultMaskReplacement) {
+		t.Fatalf("quarantine raw_payload missing redaction mask: %s", payload)
+	}
+	if gotDepth := otlpCanaryPayloadMaxAnyValueDepth(t, payload); gotDepth != cfg.Limits.MaxNestingDepth+1 {
+		t.Fatalf("quarantine raw_payload max AnyValue depth = %d, want %d (Max+1)", gotDepth, cfg.Limits.MaxNestingDepth+1)
+	}
+}
+
+func otlpCanaryPayloadMaxAnyValueDepth(t *testing.T, rawPayload string) int {
+	t.Helper()
+	var root any
+	if err := json.Unmarshal([]byte(rawPayload), &root); err != nil {
+		t.Fatalf("unmarshal quarantine raw_payload JSON: %v", err)
+	}
+	var anyDepth func(any) int
+	anyDepth = func(v any) int {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return 0
+		}
+		if kv, ok := obj["kvlistValue"].(map[string]any); ok {
+			best := 1
+			if vals, ok := kv["values"].([]any); ok {
+				for _, item := range vals {
+					if entry, ok := item.(map[string]any); ok {
+						if d := 1 + anyDepth(entry["value"]); d > best {
+							best = d
+						}
+					}
+				}
+			}
+			return best
+		}
+		if arr, ok := obj["arrayValue"].(map[string]any); ok {
+			best := 1
+			if vals, ok := arr["values"].([]any); ok {
+				for _, child := range vals {
+					if d := 1 + anyDepth(child); d > best {
+						best = d
+					}
+				}
+			}
+			return best
+		}
+		return 1
+	}
+	maxDepth := 0
+	var walk func(any)
+	walk = func(node any) {
+		switch x := node.(type) {
+		case map[string]any:
+			if attrs, ok := x["attributes"].([]any); ok {
+				for _, item := range attrs {
+					if kv, ok := item.(map[string]any); ok {
+						if d := anyDepth(kv["value"]); d > maxDepth {
+							maxDepth = d
+						}
+					}
+				}
+			}
+			for k, child := range x {
+				if k == "attributes" {
+					continue
+				}
+				walk(child)
+			}
+		case []any:
+			for _, child := range x {
+				walk(child)
+			}
+		}
+	}
+	walk(root)
+	return maxDepth
 }

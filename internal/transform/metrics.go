@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/otlpjson"
+	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/redact"
 	"github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/internal/schema"
 )
 
@@ -978,20 +979,21 @@ func MetricQuarantineRows(md pmetric.Metrics, entries []QuarantineEntry, opts Op
 					if len(group) == 0 {
 						return true
 					}
-					one := pmetric.NewMetrics()
-					orm := one.ResourceMetrics().AppendEmpty()
-					rm.Resource().CopyTo(orm.Resource())
-					orm.SetSchemaUrl(rm.SchemaUrl())
-					osm := orm.ScopeMetrics().AppendEmpty()
-					sm.Scope().CopyTo(osm.Scope())
-					osm.SetSchemaUrl(sm.SchemaUrl())
-					om := osm.Metrics().AppendEmpty()
-					copyMetricHeader(m, om)
-					pt.copyInto(om)
 					// Step 0 for the quarantine path; see SpanQuarantineRows.
+					// Copy and redact in one depth-bounded pass so adversarial
+					// nesting never recurses unboundedly through pdata.CopyTo.
 					// Attributes and exemplars are read back from the redacted
 					// copy, never from the visitor's view of the original.
-					builder.opts.Redactor.RedactMetrics(one)
+					one := pmetric.NewMetrics()
+					orm := one.ResourceMetrics().AppendEmpty()
+					builder.opts.Redactor.CopyResource(orm.Resource(), rm.Resource())
+					orm.SetSchemaUrl(rm.SchemaUrl())
+					osm := orm.ScopeMetrics().AppendEmpty()
+					builder.opts.Redactor.CopyScope(osm.Scope(), sm.Scope())
+					osm.SetSchemaUrl(sm.SchemaUrl())
+					om := osm.Metrics().AppendEmpty()
+					copyMetricHeader(m, om, builder.opts.Redactor)
+					pt.copyInto(om, builder.opts.Redactor)
 					attrs, exemplars := singleMetricPoint(om)
 
 					payload, err := marshaler.MarshalMetrics(one)
@@ -1093,10 +1095,10 @@ func SelectMetrics(md pmetric.Metrics, indices []int) pmetric.Metrics {
 					}
 					if !mStarted {
 						destM = destSM.Metrics().AppendEmpty()
-						copyMetricHeader(m, destM)
+						copyMetricHeader(m, destM, nil)
 						mStarted = true
 					}
-					pt.copyInto(destM)
+					pt.copyInto(destM, nil)
 					return true
 				})
 			}
@@ -1105,11 +1107,11 @@ func SelectMetrics(md pmetric.Metrics, indices []int) pmetric.Metrics {
 	return out
 }
 
-func copyMetricHeader(src, dst pmetric.Metric) {
+func copyMetricHeader(src, dst pmetric.Metric, r *redact.Redactor) {
 	dst.SetName(src.Name())
 	dst.SetDescription(src.Description())
 	dst.SetUnit(src.Unit())
-	src.Metadata().CopyTo(dst.Metadata())
+	r.CopyMap(dst.Metadata(), src.Metadata())
 	switch src.Type() {
 	case pmetric.MetricTypeGauge:
 		dst.SetEmptyGauge()
@@ -1129,7 +1131,7 @@ func copyMetricHeader(src, dst pmetric.Metric) {
 }
 
 type metricPointRef struct {
-	copyInto  func(pmetric.Metric)
+	copyInto  func(pmetric.Metric, *redact.Redactor)
 	attrs     pcommon.Map
 	exemplars pmetric.ExemplarSlice
 }
@@ -1144,8 +1146,8 @@ func visitMetricPoints(
 		for i := 0; i < dps.Len(); i++ {
 			dp := dps.At(i)
 			if !fn(i, metricPointRef{
-				copyInto: func(dst pmetric.Metric) {
-					dp.CopyTo(dst.Gauge().DataPoints().AppendEmpty())
+				copyInto: func(dst pmetric.Metric, r *redact.Redactor) {
+					r.CopyNumberDataPoint(dst.Gauge().DataPoints().AppendEmpty(), dp)
 				},
 				attrs:     dp.Attributes(),
 				exemplars: dp.Exemplars(),
@@ -1158,8 +1160,8 @@ func visitMetricPoints(
 		for i := 0; i < dps.Len(); i++ {
 			dp := dps.At(i)
 			if !fn(i, metricPointRef{
-				copyInto: func(dst pmetric.Metric) {
-					dp.CopyTo(dst.Sum().DataPoints().AppendEmpty())
+				copyInto: func(dst pmetric.Metric, r *redact.Redactor) {
+					r.CopyNumberDataPoint(dst.Sum().DataPoints().AppendEmpty(), dp)
 				},
 				attrs:     dp.Attributes(),
 				exemplars: dp.Exemplars(),
@@ -1172,8 +1174,8 @@ func visitMetricPoints(
 		for i := 0; i < dps.Len(); i++ {
 			dp := dps.At(i)
 			if !fn(i, metricPointRef{
-				copyInto: func(dst pmetric.Metric) {
-					dp.CopyTo(dst.Histogram().DataPoints().AppendEmpty())
+				copyInto: func(dst pmetric.Metric, r *redact.Redactor) {
+					r.CopyHistogramDataPoint(dst.Histogram().DataPoints().AppendEmpty(), dp)
 				},
 				attrs:     dp.Attributes(),
 				exemplars: dp.Exemplars(),
@@ -1186,8 +1188,8 @@ func visitMetricPoints(
 		for i := 0; i < dps.Len(); i++ {
 			dp := dps.At(i)
 			if !fn(i, metricPointRef{
-				copyInto: func(dst pmetric.Metric) {
-					dp.CopyTo(dst.ExponentialHistogram().DataPoints().AppendEmpty())
+				copyInto: func(dst pmetric.Metric, r *redact.Redactor) {
+					r.CopyExponentialHistogramDataPoint(dst.ExponentialHistogram().DataPoints().AppendEmpty(), dp)
 				},
 				attrs:     dp.Attributes(),
 				exemplars: dp.Exemplars(),
@@ -1200,8 +1202,8 @@ func visitMetricPoints(
 		for i := 0; i < dps.Len(); i++ {
 			dp := dps.At(i)
 			if !fn(i, metricPointRef{
-				copyInto: func(dst pmetric.Metric) {
-					dp.CopyTo(dst.Summary().DataPoints().AppendEmpty())
+				copyInto: func(dst pmetric.Metric, r *redact.Redactor) {
+					r.CopySummaryDataPoint(dst.Summary().DataPoints().AppendEmpty(), dp)
 				},
 				attrs:     dp.Attributes(),
 				exemplars: pmetric.NewExemplarSlice(),

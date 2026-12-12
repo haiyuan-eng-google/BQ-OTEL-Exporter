@@ -106,9 +106,7 @@ func (e *metricsExporter) pushMetricsData(ctx context.Context, md pmetric.Metric
 	if e.opts.Redactor != nil && len(decision.retryableIndices) > 0 {
 		// Peer fingerprints must see the post-redaction content that MetricRows
 		// hashed, without firing OnRedact twice or mutating the unredacted retry payload.
-		mdForPeers = pmetric.NewMetrics()
-		md.CopyTo(mdForPeers)
-		e.opts.Redactor.RedactMetrics(mdForPeers)
+		mdForPeers = e.opts.Redactor.CloneMetrics(md)
 	}
 	retry := transform.PreserveMetricOrdinalPeersForContract(mdForPeers, candidates, decision.retryableIndices, e.opts.Contract)
 	return consumererror.NewMetrics(decision.err, transform.SelectMetrics(md, retry))

@@ -1522,20 +1522,18 @@ func SpanQuarantineRows(td ptrace.Traces, entries []QuarantineEntry, opts Option
 				}
 				// The span is serialized alone with its own resource and
 				// scope, so an untruncated raw_payload is a complete OTLP/JSON
-				// export request for just this record.
+				// export request for just this record. Copy and redact in one
+				// depth-bounded pass so adversarial nesting never recurses
+				// unboundedly through pdata.CopyTo; matches were already
+				// counted by SpanRows, so this does not report telemetry.
 				one := ptrace.NewTraces()
 				ors := one.ResourceSpans().AppendEmpty()
-				rs.Resource().CopyTo(ors.Resource())
+				builder.opts.Redactor.CopyResource(ors.Resource(), rs.Resource())
 				ors.SetSchemaUrl(rs.SchemaUrl())
 				oss := ors.ScopeSpans().AppendEmpty()
-				ss.Scope().CopyTo(oss.Scope())
+				builder.opts.Redactor.CopyScope(oss.Scope(), ss.Scope())
 				oss.SetSchemaUrl(ss.SchemaUrl())
-				span.CopyTo(oss.Spans().AppendEmpty())
-				// Step 0 for the quarantine path: the copy is redacted before
-				// it is marshaled, offloaded, or mined for raw_attributes. The
-				// matches were already counted when the batch went through
-				// SpanRows, so this does not report telemetry.
-				builder.opts.Redactor.RedactTraces(one)
+				builder.opts.Redactor.CopySpan(oss.Spans().AppendEmpty(), span)
 				oneSpan := oss.Spans().At(0)
 				payload, err := marshaler.MarshalTraces(one)
 				if err != nil {
@@ -1590,16 +1588,15 @@ func LogQuarantineRows(ld plog.Logs, entries []QuarantineEntry, opts Options) []
 				if len(group) == 0 {
 					continue
 				}
+				// Step 0 for the quarantine path; see SpanQuarantineRows.
 				one := plog.NewLogs()
 				orl := one.ResourceLogs().AppendEmpty()
-				rl.Resource().CopyTo(orl.Resource())
+				builder.opts.Redactor.CopyResource(orl.Resource(), rl.Resource())
 				orl.SetSchemaUrl(rl.SchemaUrl())
 				osl := orl.ScopeLogs().AppendEmpty()
-				sl.Scope().CopyTo(osl.Scope())
+				builder.opts.Redactor.CopyScope(osl.Scope(), sl.Scope())
 				osl.SetSchemaUrl(sl.SchemaUrl())
-				lr.CopyTo(osl.LogRecords().AppendEmpty())
-				// Step 0 for the quarantine path; see SpanQuarantineRows.
-				builder.opts.Redactor.RedactLogs(one)
+				builder.opts.Redactor.CopyLogRecord(osl.LogRecords().AppendEmpty(), lr)
 				oneLR := osl.LogRecords().At(0)
 				payload, err := marshaler.MarshalLogs(one)
 				if err != nil {
