@@ -2417,6 +2417,11 @@ func TestMetadataScopesAreLeastPrivilege(t *testing.T) {
 	if got := e.metadataScopes(); !equalStrings(got, []string{bigqueryapi.BigqueryScope}) {
 		t.Fatalf("search index creation scopes = %v, want admin", got)
 	}
+	cfg.AutoCreate.SearchIndexes = false
+	cfg.AutoCreate.CompanionTVFs = true
+	if got := e.metadataScopes(); !equalStrings(got, []string{bigqueryapi.BigqueryScope}) {
+		t.Fatalf("companion TVF creation scopes = %v, want admin", got)
+	}
 }
 
 func TestPrepareDestinationAppliesPartitionLifecycleOptions(t *testing.T) {
@@ -4159,5 +4164,294 @@ func TestPrepareDestinationContractV1CandidateLabelsAndAdmission(t *testing.T) {
 				t.Fatalf("UpdateTable called %d times (%+v), want 0", len(admin.updates), admin.updates)
 			}
 		})
+	})
+}
+
+func TestPrepareDestinationCompanionTVFs(t *testing.T) {
+	wantDDLs := schema.CompanionTVFDDLs("my-project", "otel", defaultSpansTable, defaultLogsTable)
+
+	t.Run("disabled by default runs no TVF DDL", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = true
+		if cfg.AutoCreate.CompanionTVFs {
+			t.Fatal("AutoCreate.CompanionTVFs should default to false")
+		}
+		admin := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultSpansTable:              {err: notFound()},
+				defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				defaultMetricsTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.prepareDestination(context.Background(), admin); err != nil {
+			t.Fatalf("prepareDestination failed: %v", err)
+		}
+		if len(admin.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want none when companion_tvfs is false", admin.ranDDLs)
+		}
+	})
+
+	t.Run("require_partition_filter skips unprunable views and creates all three companion TVFs", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = true
+		cfg.AutoCreate.CompanionTVFs = true
+		cfg.Traces.RequirePartitionFilter = true
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate() unexpected error: %v", err)
+		}
+
+		admin := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultSpansTable:              {err: notFound()},
+				defaultLogsTable + "_dedup":    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				defaultMetricsTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.prepareDestination(context.Background(), admin); err != nil {
+			t.Fatalf("prepareDestination failed: %v", err)
+		}
+		// Unprunable views must stay skipped while all three bounded TVFs are created.
+		for _, skippedView := range []string{
+			schema.GenAIAgentTrajectoryViewName,
+			schema.GenAILogsViewName,
+			schema.GenAIMetricExemplarsViewName,
+		} {
+			if _, created := admin.createdTables[skippedView]; created {
+				t.Errorf("unprunable view %s should stay skipped when require_partition_filter is true", skippedView)
+			}
+		}
+		wantOrder := []string{
+			wantDDLs[schema.GenAIAgentTrajectoryTVFName],
+			wantDDLs[schema.GenAILogsTVFName],
+			wantDDLs[schema.GenAIMetricExemplarsTVFName],
+		}
+		if !equalStrings(admin.ranDDLs, wantOrder) {
+			t.Fatalf("ranDDLs count=%d, want %d\ngot:  %v\nwant: %v", len(admin.ranDDLs), len(wantOrder), admin.ranDDLs, wantOrder)
+		}
+	})
+
+	t.Run("traces single-signal creates trajectory TVF and skips missing peer TVFs with info", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = true
+		cfg.AutoCreate.CompanionTVFs = true
+		cfg.Traces.RequirePartitionFilter = true
+
+		core, logs := observer.New(zap.InfoLevel)
+		admin := &fakeDestinationAdmin{
+			datasetMetadata:  &bq.DatasetMetadata{},
+			tableMetadataErr: notFound(),
+		}
+		e := newSignalExporter(
+			component.TelemetrySettings{Logger: zap.New(core)},
+			cfg, cfg.Traces.Table, schema.SpansTableSchema(),
+		)
+		if err := e.prepareDestination(context.Background(), admin); err != nil {
+			t.Fatalf("prepareDestination failed: %v", err)
+		}
+		want := []string{wantDDLs[schema.GenAIAgentTrajectoryTVFName]}
+		if !equalStrings(admin.ranDDLs, want) {
+			t.Fatalf("ranDDLs = %v, want only trajectory TVF", admin.ranDDLs)
+		}
+		if logs.FilterMessage("prerequisite view does not exist; skipping companion TVF until a later start").Len() != 2 {
+			t.Fatalf("expected 2 info logs for skipped peer TVFs, got %+v", logs.All())
+		}
+	})
+
+	t.Run("logs exporter creates tvf_gen_ai_logs once spans dedup view exists", func(t *testing.T) {
+		// Peer missing: skips cleanly.
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionTVFs = true
+		adminMissing := &fakeDestinationAdmin{datasetMetadata: &bq.DatasetMetadata{}, tableMetadataErr: notFound()}
+		e := newTestSignalExporter(cfg, cfg.Logs.Table, schema.LogsTableSchema())
+		if err := e.prepareDestination(context.Background(), adminMissing); err != nil {
+			t.Fatalf("prepareDestination (missing peer) failed: %v", err)
+		}
+		if len(adminMissing.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want none while spans dedup view is absent", adminMissing.ranDDLs)
+		}
+
+		// Peer present: creates tvf_gen_ai_logs even with companion_views=false.
+		adminPresent := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultLogsTable:             {err: notFound()},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		if err := e.prepareDestination(context.Background(), adminPresent); err != nil {
+			t.Fatalf("prepareDestination (present peer) failed: %v", err)
+		}
+		want := []string{wantDDLs[schema.GenAILogsTVFName]}
+		if !equalStrings(adminPresent.ranDDLs, want) {
+			t.Fatalf("ranDDLs = %v, want %v", adminPresent.ranDDLs, want)
+		}
+	})
+
+	t.Run("metrics exporter creates tvf_gen_ai_metric_exemplars when prerequisites exist", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionViews = true
+		cfg.AutoCreate.CompanionTVFs = true
+		cfg.Traces.RequirePartitionFilter = true
+
+		// Without spans dedup view, TVF is skipped.
+		adminNoSpans := &fakeDestinationAdmin{datasetMetadata: &bq.DatasetMetadata{}, tableMetadataErr: notFound()}
+		e := newTestSignalExporter(cfg, cfg.Metrics.Table, schema.MetricsTableSchema())
+		if err := e.prepareDestination(context.Background(), adminNoSpans); err != nil {
+			t.Fatalf("prepareDestination (no spans) failed: %v", err)
+		}
+		if len(adminNoSpans.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want none while spans dedup view is absent", adminNoSpans.ranDDLs)
+		}
+
+		// With spans dedup view present (and v_gen_ai_metrics ensured by companion_views), TVF is created.
+		adminReady := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultMetricsTable:          {err: notFound()},
+				defaultSpansTable:            {metadata: &bq.TableMetadata{RequirePartitionFilter: true}},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		if err := e.prepareDestination(context.Background(), adminReady); err != nil {
+			t.Fatalf("prepareDestination (ready) failed: %v", err)
+		}
+		want := []string{wantDDLs[schema.GenAIMetricExemplarsTVFName]}
+		if !equalStrings(adminReady.ranDDLs, want) {
+			t.Fatalf("ranDDLs = %v, want %v", adminReady.ranDDLs, want)
+		}
+
+		// With companion_views=false, v_gen_ai_metrics is probed: absent skips, externally present creates.
+		cfgNoViews := validConfig()
+		cfgNoViews.AutoCreate.Tables = true
+		cfgNoViews.AutoCreate.CompanionTVFs = true
+		eNoViews := newTestSignalExporter(cfgNoViews, cfgNoViews.Metrics.Table, schema.MetricsTableSchema())
+
+		adminMissingMetricsView := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultMetricsTable:          {err: notFound()},
+				schema.GenAIMetricsViewName:  {err: notFound()},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		if err := eNoViews.prepareDestination(context.Background(), adminMissingMetricsView); err != nil {
+			t.Fatalf("prepareDestination (no v_gen_ai_metrics) failed: %v", err)
+		}
+		if len(adminMissingMetricsView.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want none when v_gen_ai_metrics is absent", adminMissingMetricsView.ranDDLs)
+		}
+
+		adminExternalMetricsView := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultMetricsTable:          {err: notFound()},
+				schema.GenAIMetricsViewName:  {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+		}
+		if err := eNoViews.prepareDestination(context.Background(), adminExternalMetricsView); err != nil {
+			t.Fatalf("prepareDestination (external v_gen_ai_metrics) failed: %v", err)
+		}
+		if !equalStrings(adminExternalMetricsView.ranDDLs, want) {
+			t.Fatalf("ranDDLs = %v, want %v", adminExternalMetricsView.ranDDLs, want)
+		}
+	})
+
+	t.Run("unreadable prerequisite warns and skips while context cancellation and DDL errors fail startup", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionTVFs = true
+
+		core, logs := observer.New(zap.WarnLevel)
+		adminUnreadable := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultLogsTable:             {err: notFound()},
+				defaultSpansTable + "_dedup": {err: forbidden()},
+			},
+		}
+		e := newSignalExporter(
+			component.TelemetrySettings{Logger: zap.New(core)},
+			cfg, cfg.Logs.Table, schema.LogsTableSchema(),
+		)
+		if err := e.prepareDestination(context.Background(), adminUnreadable); err != nil {
+			t.Fatalf("unreadable prerequisite should warn and skip, got err: %v", err)
+		}
+		if len(adminUnreadable.ranDDLs) != 0 {
+			t.Fatalf("ranDDLs = %v, want none on unreadable prerequisite", adminUnreadable.ranDDLs)
+		}
+		if logs.FilterMessage("prerequisite view metadata is unreadable; skipping companion TVF").Len() != 1 {
+			t.Fatalf("expected 1 warn log for unreadable prerequisite, got %+v", logs.All())
+		}
+
+		adminCanceled := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultLogsTable:             {err: notFound()},
+				defaultSpansTable + "_dedup": {err: context.DeadlineExceeded},
+			},
+		}
+		if err := e.prepareDestination(context.Background(), adminCanceled); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("context error on prerequisite probe = %v, want context.DeadlineExceeded", err)
+		}
+
+		adminDDLErr := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultLogsTable:             {err: notFound()},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+			runDDLErr: forbidden(),
+		}
+		if err := e.prepareDestination(context.Background(), adminDDLErr); err == nil || !strings.Contains(err.Error(), schema.GenAILogsTVFName) {
+			t.Fatalf("RunDDL error = %v, want error naming %s", err, schema.GenAILogsTVFName)
+		}
+	})
+
+	t.Run("idempotent reconciliation on existing table and views runs CREATE OR REPLACE TABLE FUNCTION", func(t *testing.T) {
+		cfg := validConfig()
+		cfg.AutoCreate.Tables = true
+		cfg.AutoCreate.CompanionTVFs = true
+		cfg.Traces.RequirePartitionFilter = true
+
+		spansMD := &bq.TableMetadata{
+			Schema:                 testsupport.MustBigQuerySchema(t, schema.SpansTableSchema()),
+			Labels:                 schema.ContractLabels(schema.ContractV1Candidate),
+			RequirePartitionFilter: true,
+		}
+		admin := &fakeDestinationAdmin{
+			datasetMetadata: &bq.DatasetMetadata{},
+			tableMetadataByID: map[string]fakeTableMetadataResponse{
+				defaultSpansTable:            {metadata: spansMD},
+				defaultSpansTable + "_dedup": {metadata: &bq.TableMetadata{ViewQuery: fmt.Sprintf(schema.SpansDedupViewQuery, "my-project", "otel", defaultSpansTable)}},
+				schema.GenAISpansViewName:    {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				defaultLogsTable + "_dedup":  {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+				schema.GenAIMetricsViewName:  {metadata: &bq.TableMetadata{ViewQuery: "SELECT 1"}},
+			},
+			createErrByID: map[string]error{
+				defaultSpansTable + "_dedup": alreadyExists(),
+			},
+		}
+		e := newTestSignalExporter(cfg, cfg.Traces.Table, schema.SpansTableSchema())
+		if err := e.prepareDestination(context.Background(), admin); err != nil {
+			t.Fatalf("idempotent prepareDestination failed: %v", err)
+		}
+		wantOrder := []string{
+			wantDDLs[schema.GenAIAgentTrajectoryTVFName],
+			wantDDLs[schema.GenAILogsTVFName],
+			wantDDLs[schema.GenAIMetricExemplarsTVFName],
+		}
+		if !equalStrings(admin.ranDDLs, wantOrder) {
+			t.Fatalf("idempotent ranDDLs = %v, want %v", admin.ranDDLs, wantOrder)
+		}
 	})
 }

@@ -137,6 +137,7 @@ var configInventoryGolden = map[string]configKeyGolden{
 	"auto_create.companion_views":        {Since: "v0.0.1", Stability: stabilityStable},
 	"auto_create.allow_unprunable_views": {Since: "v0.0.1", Stability: stabilityStable},
 	"auto_create.search_indexes":         {Since: "v0.0.1", Stability: stabilityStable},
+	"auto_create.companion_tvfs":         {Since: "v0.3.0", Stability: stabilityStable},
 
 	"write.max_request_bytes":     {Since: "v0.0.1", Stability: stabilityStable},
 	"write.max_row_bytes":         {Since: "v0.0.1", Stability: stabilityStable},

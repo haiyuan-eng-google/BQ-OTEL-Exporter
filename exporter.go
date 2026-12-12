@@ -514,7 +514,7 @@ func (e *signalExporter) metadataClientOptions(ctx context.Context) ([]option.Cl
 }
 
 func (e *signalExporter) metadataScopes() []string {
-	if e.cfg.AutoCreate.Dataset || e.cfg.AutoCreate.Tables || e.cfg.AutoCreate.SearchIndexes {
+	if e.cfg.AutoCreate.Dataset || e.cfg.AutoCreate.Tables || e.cfg.AutoCreate.SearchIndexes || e.cfg.AutoCreate.CompanionTVFs {
 		return []string{bigqueryapi.BigqueryScope}
 	}
 	return []string{scopeRead}

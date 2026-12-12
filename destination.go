@@ -381,10 +381,18 @@ func (e *signalExporter) prepareSignalDestination(ctx context.Context, admin des
 			return err
 		}
 	}
-	if !e.cfg.AutoCreate.CompanionViews {
-		return nil
+	var ensuredViews map[string]bool
+	if e.cfg.AutoCreate.CompanionViews {
+		var err error
+		ensuredViews, err = e.createCompanionViews(ctx, admin, effectiveTableMD)
+		if err != nil {
+			return err
+		}
 	}
-	return e.createCompanionViews(ctx, admin, effectiveTableMD)
+	if e.cfg.AutoCreate.CompanionTVFs {
+		return e.createCompanionTVFs(ctx, admin, ensuredViews)
+	}
+	return nil
 }
 
 func (e *signalExporter) reconcileTableSchema(
@@ -661,22 +669,29 @@ func (e *signalExporter) createDedupView(
 // never fails startup.
 func (e *signalExporter) createCompanionViews(
 	ctx context.Context, admin destinationAdmin, effectiveTableMD *bq.TableMetadata,
-) error {
+) (map[string]bool, error) {
+	ensured := map[string]bool{}
 	contract := schema.ContractForSchema(e.schema)
 	if proto.Equal(e.schema, schema.MetricsTableSchema()) {
 		views := schema.MetricsCompanionViewsMetadataForContract(contract, e.cfg.Project, e.cfg.Dataset, e.table)
+		order := slices.Sorted(maps.Keys(views))
 		preserved, err := e.ensureCompanionViews(ctx, admin,
-			slices.Sorted(maps.Keys(views)), views, e.destinationOptions().Labels, false)
+			order, views, e.destinationOptions().Labels, false)
 		if err != nil {
-			return err
+			return nil, err
+		}
+		for _, id := range order {
+			if _, ok := views[id]; ok {
+				ensured[id] = true
+			}
 		}
 		ok, err := e.probePeerDedupView(ctx, admin, "span", e.cfg.Traces.Table, schema.GenAIMetricExemplarsViewName)
 		if err != nil || !ok {
-			return err
+			return ensured, err
 		}
 		ok, err = e.peerSpanTableAllowsCrossSignalView(ctx, admin, e.cfg.Traces.Table, schema.GenAIMetricExemplarsViewName)
 		if err != nil || !ok {
-			return err
+			return ensured, err
 		}
 		exemplarViews := map[string]*bq.TableMetadata{
 			schema.GenAIMetricExemplarsViewName: schema.MetricExemplarsCompanionViewMetadataForContract(
@@ -684,7 +699,10 @@ func (e *signalExporter) createCompanionViews(
 		}
 		_, err = e.ensureCompanionViews(ctx, admin,
 			[]string{schema.GenAIMetricExemplarsViewName}, exemplarViews, e.destinationOptions().Labels, preserved)
-		return err
+		if err == nil {
+			ensured[schema.GenAIMetricExemplarsViewName] = true
+		}
+		return ensured, err
 	}
 	isSpans := proto.Equal(e.schema, schema.SpansTableSchema())
 	spansTable, logsTable := e.table, e.cfg.Logs.Table
@@ -709,12 +727,12 @@ func (e *signalExporter) createCompanionViews(
 		// a spans table that allows cross-signal joins.
 		ok, err := e.probePeerDedupView(ctx, admin, "span", spansTable, schema.GenAILogsViewName)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if ok {
 			ok, err = e.peerSpanTableAllowsCrossSignalView(ctx, admin, spansTable, schema.GenAILogsViewName)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if !ok {
@@ -722,13 +740,18 @@ func (e *signalExporter) createCompanionViews(
 		}
 	}
 	if _, err := e.ensureCompanionViews(ctx, admin, order, views, e.destinationOptions().Labels, false); err != nil {
-		return err
+		return nil, err
+	}
+	for _, id := range order {
+		if _, ok := views[id]; ok {
+			ensured[id] = true
+		}
 	}
 
 	if isSpans {
 		ok, err := e.probePeerDedupView(ctx, admin, "log", logsTable, schema.GenAILogsViewName)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if ok && !e.skipCrossSignalView(spansTable, schema.GenAILogsViewName, spansRequireFilter) {
 			allLogViews := schema.CompanionViewsMetadataForContract(contract, e.cfg.Project, e.cfg.Dataset, spansTable, logsTable, false)
@@ -736,14 +759,15 @@ func (e *signalExporter) createCompanionViews(
 				logViews := map[string]*bq.TableMetadata{schema.GenAILogsViewName: v}
 				if _, err := e.ensureCompanionViews(ctx, admin,
 					[]string{schema.GenAILogsViewName}, logViews, e.effectiveLabels(e.cfg.Logs.Labels), false); err != nil {
-					return err
+					return nil, err
 				}
+				ensured[schema.GenAILogsViewName] = true
 			}
 		}
 
 		ok, err = e.probePeerDedupView(ctx, admin, "metric", e.cfg.Metrics.Table, schema.GenAIMetricExemplarsViewName)
 		if err != nil || !ok {
-			return err
+			return ensured, err
 		}
 		// v_gen_ai_metrics reads only the metric dedup view, so it is ensured
 		// whatever the spans table requires; only the exemplar view joins spans.
@@ -755,9 +779,135 @@ func (e *signalExporter) createCompanionViews(
 			order = append(order, schema.GenAIMetricExemplarsViewName)
 		}
 		_, err = e.ensureCompanionViews(ctx, admin, order, metricViews, e.effectiveLabels(e.cfg.Metrics.Labels), false)
-		return err
+		if err == nil {
+			for _, id := range order {
+				ensured[id] = true
+			}
+		}
+		return ensured, err
+	}
+	return ensured, nil
+}
+
+// createCompanionTVFs provisions and reconciles the bounded-window companion
+// Table-Valued Functions (tvf_gen_ai_agent_trajectory, tvf_gen_ai_logs, and
+// tvf_gen_ai_metric_exemplars) for the active signal using idempotent
+// CREATE OR REPLACE TABLE FUNCTION DDL. Unlike the three unprunable companion
+// views, these TVFs accept static timestamp window parameters and remain
+// partition-prunable when require_partition_filter = true is enabled.
+//
+// Each TVF is executed only once its prerequisite views exist (either ensured
+// earlier in this startup or verified via TableMetadata). A missing or
+// unreadable prerequisite view skips that TVF with a notice/warning so
+// multi-signal exporters can start in any order and single-signal deployments
+// remain unaffected.
+func (e *signalExporter) createCompanionTVFs(
+	ctx context.Context, admin destinationAdmin, ensuredViews map[string]bool,
+) error {
+	contract := schema.ContractForSchema(e.schema)
+	isSpans := proto.Equal(e.schema, schema.SpansTableSchema())
+	isLogs := proto.Equal(e.schema, schema.LogsTableSchema())
+	isMetrics := proto.Equal(e.schema, schema.MetricsTableSchema())
+	if !isSpans && !isLogs && !isMetrics {
+		return nil
+	}
+
+	spansTable := e.cfg.Traces.Table
+	logsTable := e.cfg.Logs.Table
+	if isSpans {
+		spansTable = e.table
+	}
+	if isLogs {
+		logsTable = e.table
+	}
+	ddls := schema.CompanionTVFDDLsForContract(contract, e.cfg.Project, e.cfg.Dataset, spansTable, logsTable)
+
+	type tvfSpec struct {
+		name          string
+		requiredViews []string
+	}
+	var specs []tvfSpec
+	switch {
+	case isSpans:
+		specs = []tvfSpec{
+			{
+				name:          schema.GenAIAgentTrajectoryTVFName,
+				requiredViews: []string{schema.GenAISpansViewName},
+			},
+			{
+				name:          schema.GenAILogsTVFName,
+				requiredViews: []string{logsTable + "_dedup"},
+			},
+			{
+				name:          schema.GenAIMetricExemplarsTVFName,
+				requiredViews: []string{schema.GenAIMetricsViewName},
+			},
+		}
+	case isLogs:
+		specs = []tvfSpec{
+			{
+				name:          schema.GenAILogsTVFName,
+				requiredViews: []string{spansTable + "_dedup"},
+			},
+		}
+	case isMetrics:
+		specs = []tvfSpec{
+			{
+				name:          schema.GenAIMetricExemplarsTVFName,
+				requiredViews: []string{schema.GenAIMetricsViewName, spansTable + "_dedup"},
+			},
+		}
+	}
+
+	for _, spec := range specs {
+		ready := true
+		for _, reqView := range spec.requiredViews {
+			if ensuredViews[reqView] {
+				continue
+			}
+			ok, err := e.probeCompanionTVFPrereq(ctx, admin, reqView, spec.name)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				ready = false
+				break
+			}
+		}
+		if !ready {
+			continue
+		}
+		ddl := ddls[spec.name]
+		if err := admin.RunDDL(ctx, ddl); err != nil {
+			return fmt.Errorf("creating companion TVF %s.%s.%s: %w", e.cfg.Project, e.cfg.Dataset, spec.name, err)
+		}
 	}
 	return nil
+}
+
+func (e *signalExporter) probeCompanionTVFPrereq(
+	ctx context.Context, admin destinationAdmin, viewID, tvfID string,
+) (bool, error) {
+	viewName := e.cfg.Project + "." + e.cfg.Dataset + "." + viewID
+	tvfName := e.cfg.Project + "." + e.cfg.Dataset + "." + tvfID
+	if _, err := admin.TableMetadata(ctx, viewID); err != nil {
+		switch {
+		case isContextError(err):
+			return false, fmt.Errorf("reading prerequisite view metadata %s for companion TVF %s: %w", viewName, tvfName, err)
+		case isNotFound(err):
+			if e.logger != nil {
+				e.logger.Info("prerequisite view does not exist; skipping companion TVF until a later start",
+					zap.String("tvf", tvfName), zap.String("requires", viewName))
+			}
+		default:
+			if e.logger != nil {
+				e.logger.Warn("prerequisite view metadata is unreadable; skipping companion TVF",
+					zap.String("tvf", tvfName), zap.String("requires", viewName), zap.Error(err))
+			}
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 // tableRequiresPartitionFilter reports whether a table's metadata, in either of

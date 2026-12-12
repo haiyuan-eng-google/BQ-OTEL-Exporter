@@ -1153,8 +1153,9 @@ var helmUnexposedExporterKeys = map[string]string{
 	"limits.max_attribute_key_bytes": "structural limits keep the exporter defaults",
 	"limits.max_value_bytes":         "structural limits keep the exporter defaults",
 
-	"logs.log_name_attribute":  "the exporter falls back to well-known attributes, then the service name",
-	"logs.insert_id_attribute": "the exporter falls back to well-known attributes, then the record fingerprint",
+	"logs.log_name_attribute":    "the exporter falls back to well-known attributes, then the service name",
+	"logs.insert_id_attribute":   "the exporter falls back to well-known attributes, then the record fingerprint",
+	"auto_create.companion_tvfs": "requires a post-v0.2.0 Collector image; Helm exposes it once Chart.yaml appVersion advances past 0.2.0",
 }
 
 func TestHelmChartExposesExporterOptions(t *testing.T) {

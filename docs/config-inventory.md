@@ -10,7 +10,7 @@ the key set, types and defaults below are compared with the `Config` struct
 and its defaults on every test run, and a key cannot leave `Config` without a
 deprecation entry and a section in [`docs/migration.md`](migration.md).
 
-The exporter declares **105 keys**: 92 stable and **13 experimental**. Keys
+The exporter declares **106 keys**: 93 stable and **13 experimental**. Keys
 added after `v0.0.1` record the release that introduced them; the per-key
 history before tagging is in `git log -S` over `config.go`.
 
@@ -104,6 +104,7 @@ history before tagging is in `git log -S` over `config.go`.
 | `auto_create.companion_views` | `bool` | `false` | v0.0.1 | stable | Creates and reconciles the companion views (`v_gen_ai_*`, `v_mcp_*`, `otel_spans_as_allspans`, `otel_logs_as_alllogs`); requires `auto_create.tables`. |
 | `auto_create.allow_unprunable_views` | `bool` | `false` | v0.0.1 | stable | Also creates the cross-signal views that cannot be partition-pruned when the spans table requires a partition filter; otherwise they are skipped with a warning. |
 | `auto_create.search_indexes` | `bool` | `false` | v0.0.1 | stable | Runs `CREATE SEARCH INDEX IF NOT EXISTS` on the signal tables; requires `auto_create.tables` and `bigquery.jobs.create`. |
+| `auto_create.companion_tvfs` | `bool` | `false` | v0.3.0 | stable | Runs `CREATE OR REPLACE TABLE FUNCTION` for the bounded-window companion TVFs (`tvf_gen_ai_logs`, `tvf_gen_ai_metric_exemplars`, `tvf_gen_ai_agent_trajectory`) when their prerequisite views exist; requires `auto_create.tables` and `bigquery.jobs.create`. |
 | `write.max_request_bytes` | `int` | `8388608` | v0.0.1 | stable | Serialized-request size at which a batch is split before `AppendRows` (8 MiB); must stay below the API's 10 MB limit. |
 | `write.max_row_bytes` | `int` | `1048576` | v0.0.1 | stable | Largest serialized row accepted (1 MiB); larger rows are rejected and, if enabled, quarantined. |
 | `write.max_inflight_requests` | `int` | `8` | v0.0.1 | stable | Upper bound on concurrent unacknowledged `AppendRows` requests per stream. |

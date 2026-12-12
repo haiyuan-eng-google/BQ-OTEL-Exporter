@@ -119,6 +119,7 @@ bigquery/full:
     # the spans table in effect requires a partition filter.
     allow_unprunable_views: false
     search_indexes: true
+    companion_tvfs: true
   # Enterprise governance.
   kms_key_name: projects/my-project/locations/us-central1/keyRings/otel/cryptoKeys/bq
   labels:

@@ -147,6 +147,7 @@ func TestLoadConfig(t *testing.T) {
 					CompanionViews:       true,
 					AllowUnprunableViews: false,
 					SearchIndexes:        true,
+					CompanionTVFs:        true,
 				}
 				cfg.Write = WriteConfig{
 					MaxRequestBytes:     8388608,
@@ -327,6 +328,10 @@ func TestValidateRejects(t *testing.T) {
 			func(c *Config) { c.AutoCreate.SearchIndexes = true },
 			"auto_create.search_indexes requires auto_create.tables",
 		},
+		"companion tvfs need table creation": {
+			func(c *Config) { c.AutoCreate.CompanionTVFs = true },
+			"auto_create.companion_tvfs requires auto_create.tables",
+		},
 		"bad limits": {func(c *Config) { c.Limits.MaxNestingDepth = 0 }, "max_nesting_depth must be positive"},
 		"two credential methods": {func(c *Config) {
 			c.Credentials.File = "/k.json"
@@ -362,6 +367,12 @@ func TestValidateRejects(t *testing.T) {
 			c.AutoCreate.Tables = true
 			c.AutoCreate.SearchIndexes = true
 		}, "auto_create.search_indexes cannot be enabled"},
+		"no-auth with companion tvfs creation": {func(c *Config) {
+			c.Endpoint.URL = "localhost:9050"
+			c.Endpoint.WithoutAuthentication = true
+			c.AutoCreate.Tables = true
+			c.AutoCreate.CompanionTVFs = true
+		}, "auto_create.companion_tvfs cannot be enabled"},
 		"zero exporter timeout": {func(c *Config) {
 			c.TimeoutSettings.Timeout = 0
 		}, "timeout must be positive"},

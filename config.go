@@ -263,6 +263,19 @@ type AutoCreateConfig struct {
 	// SearchIndexes runs CREATE SEARCH INDEX IF NOT EXISTS on signal tables
 	// at startup. Requires tables and bigquery.jobs.create.
 	SearchIndexes bool `mapstructure:"search_indexes"`
+	// CompanionTVFs runs CREATE OR REPLACE TABLE FUNCTION at startup to create
+	// and reconcile the bounded-window companion Table-Valued Functions
+	// (tvf_gen_ai_logs, tvf_gen_ai_metric_exemplars, and
+	// tvf_gen_ai_agent_trajectory), providing partition-prunable alternatives
+	// to the three unprunable companion views when require_partition_filter is
+	// enabled. Each TVF is created once its prerequisite views exist
+	// (v_gen_ai_spans for tvf_gen_ai_agent_trajectory, otel_logs_dedup and
+	// otel_spans_dedup for tvf_gen_ai_logs, and v_gen_ai_metrics and
+	// otel_spans_dedup for tvf_gen_ai_metric_exemplars); a missing prerequisite
+	// view is skipped with a notice so multi-signal exporters can start in any
+	// order. Requires tables and bigquery.jobs.create (plus routine
+	// create/update permissions on the dataset).
+	CompanionTVFs bool `mapstructure:"companion_tvfs"`
 }
 
 // WriteConfig holds Storage Write API tuning knobs.
@@ -554,6 +567,9 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 	if cfg.AutoCreate.SearchIndexes && !cfg.AutoCreate.Tables {
 		errs = append(errs, errors.New("auto_create.search_indexes requires auto_create.tables"))
 	}
+	if cfg.AutoCreate.CompanionTVFs && !cfg.AutoCreate.Tables {
+		errs = append(errs, errors.New("auto_create.companion_tvfs requires auto_create.tables"))
+	}
 	if cfg.Endpoint.WithoutAuthentication {
 		if cfg.AutoCreate.Dataset {
 			errs = append(errs, errors.New(
@@ -566,6 +582,10 @@ func (cfg *Config) ValidateForContract(c schema.Contract) error {
 		if cfg.AutoCreate.SearchIndexes {
 			errs = append(errs, errors.New(
 				"auto_create.search_indexes cannot be enabled with endpoint.without_authentication"))
+		}
+		if cfg.AutoCreate.CompanionTVFs {
+			errs = append(errs, errors.New(
+				"auto_create.companion_tvfs cannot be enabled with endpoint.without_authentication"))
 		}
 	}
 
