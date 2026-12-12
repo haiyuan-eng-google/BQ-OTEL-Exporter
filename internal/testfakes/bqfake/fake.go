@@ -107,6 +107,11 @@ type periodicFaultState struct {
 	pendingRetries map[pendingRetryKey]time.Duration
 }
 
+type queuedUpdatedSchema struct {
+	schema    *storagepb.TableSchema
+	remaining int
+}
+
 // Server hosts both an in-process gRPC BigQueryWriteServer and an httptest
 // BigQuery REST v2 metadata server.
 type Server struct {
@@ -121,6 +126,9 @@ type Server struct {
 
 	mu                                    sync.Mutex
 	schemas                               map[string]*storagepb.TableSchema
+	schemaVersions                        map[string]uint64
+	queuedUpdatedSchemas                  map[string][]queuedUpdatedSchema
+	updatedSchemaSentByTable              map[string]int64
 	descriptors                           map[string]protoreflect.MessageDescriptor
 	rows                                  map[string][]map[string]any
 	faults                                []Fault
@@ -308,6 +316,9 @@ func New() (*Server, error) {
 		),
 		servedCh:                              make(chan struct{}),
 		schemas:                               make(map[string]*storagepb.TableSchema),
+		schemaVersions:                        make(map[string]uint64),
+		queuedUpdatedSchemas:                  make(map[string][]queuedUpdatedSchema),
+		updatedSchemaSentByTable:              make(map[string]int64),
 		descriptors:                           make(map[string]protoreflect.MessageDescriptor),
 		rows:                                  make(map[string][]map[string]any),
 		periodicFaults:                        make(map[string]*periodicFaultState),
@@ -442,8 +453,113 @@ func (s *Server) registerTableSchemaLocked(table string, ts *storagepb.TableSche
 	if err != nil {
 		return err
 	}
-	s.schemas[table] = ts
+	cloned := proto.CloneOf(ts)
+	prev := s.schemas[table]
+	s.schemas[table] = cloned
 	s.descriptors[table] = md
+	if s.schemaVersions == nil {
+		s.schemaVersions = make(map[string]uint64)
+	}
+	switch {
+	case s.schemaVersions[table] == 0:
+		s.schemaVersions[table] = 1
+	case prev != nil && !proto.Equal(prev, cloned):
+		s.schemaVersions[table]++
+	}
+	return nil
+}
+
+// UpdateTableSchema updates the destination table's storagepb.TableSchema
+// (and REST v2 Table.Schema when seeded) to simulate a live BigQuery schema
+// evolution such as ALTER TABLE ... ADD COLUMN. Active AppendRows streams
+// opened before the update receive the evolved schema in UpdatedSchema on
+// their next acknowledged AppendRowsResponse.
+func (s *Server) UpdateTableSchema(project, dataset, table string, ts *storagepb.TableSchema) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	qualKey := CanonicalTableKey(project, dataset, table)
+	prev := s.schemas[qualKey]
+	if prev == nil {
+		prev = s.schemas[table]
+	}
+	baseVer := max(s.schemaVersions[qualKey], s.schemaVersions[table], uint64(1))
+	changed := prev == nil || !proto.Equal(prev, ts)
+	if err := s.registerTableSchemaLocked(qualKey, ts); err != nil {
+		return err
+	}
+	if changed && s.schemaVersions[qualKey] <= baseVer {
+		s.schemaVersions[qualKey] = baseVer + 1
+	} else if !changed && s.schemaVersions[qualKey] < baseVer {
+		s.schemaVersions[qualKey] = baseVer
+	}
+	dsKey := project + "." + dataset
+	if byTable := s.tables[dsKey]; byTable != nil {
+		if existing := byTable[table]; existing != nil {
+			existing.Schema = toRESTTableSchema(ts)
+			s.etagSeq++
+			existing.Etag = fmt.Sprintf("etag-%s-%d", table, s.etagSeq)
+		}
+	}
+	return nil
+}
+
+// EnqueueUpdatedSchema queues explicit UpdatedSchema notifications to attach
+// to the next count acknowledged AppendRowsResponse messages for table (accepts
+// either CanonicalTableKey(project, dataset, table), bare table name, or ""
+// for any table).
+func (s *Server) EnqueueUpdatedSchema(table string, ts *storagepb.TableSchema, count int) {
+	if ts == nil || count <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queuedUpdatedSchemas == nil {
+		s.queuedUpdatedSchemas = make(map[string][]queuedUpdatedSchema)
+	}
+	s.queuedUpdatedSchemas[table] = append(s.queuedUpdatedSchemas[table], queuedUpdatedSchema{
+		schema:    proto.CloneOf(ts),
+		remaining: count,
+	})
+}
+
+// UpdatedSchemaSentCount returns the total number of acknowledged
+// AppendRowsResponse messages for table on which UpdatedSchema was populated.
+func (s *Server) UpdatedSchemaSentCount(table string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.updatedSchemaSentByTable[table]
+}
+
+func (s *Server) activeSchemaLocked(streamTable, streamBareTable string) (*storagepb.TableSchema, uint64) {
+	if ts := s.schemas[streamTable]; ts != nil {
+		return ts, s.schemaVersions[streamTable]
+	}
+	if streamBareTable != "" {
+		if ts := s.schemas[streamBareTable]; ts != nil {
+			return ts, s.schemaVersions[streamBareTable]
+		}
+	}
+	return nil, 0
+}
+
+func (s *Server) popQueuedUpdatedSchemaLocked(streamTable, streamBareTable string) *storagepb.TableSchema {
+	for _, key := range []string{streamTable, streamBareTable, ""} {
+		queue := s.queuedUpdatedSchemas[key]
+		if len(queue) == 0 {
+			continue
+		}
+		out := proto.CloneOf(queue[0].schema)
+		queue[0].remaining--
+		if queue[0].remaining <= 0 {
+			queue = queue[1:]
+		}
+		if len(queue) == 0 {
+			delete(s.queuedUpdatedSchemas, key)
+		} else {
+			s.queuedUpdatedSchemas[key] = queue
+		}
+		return out
+	}
 	return nil
 }
 
@@ -2677,6 +2793,8 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 	var streamTable string
 	var streamBareTable string
 	var streamDesc protoreflect.MessageDescriptor
+	var streamSchemaBound bool
+	var streamSchemaVersion uint64
 	var ignoreFields [3]protowire.Number
 	var seqFDs sequenceKeyFieldDescriptors
 
@@ -3213,8 +3331,21 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 		default:
 			uncertainRowCount = len(serialized)
 		}
+		var respUpdatedSchema *storagepb.TableSchema
 		if fault.Mode == FaultCommitThenStreamClosed {
 			s.recordUncertainCommitFaultLocked(streamTable, uncertainRowCount)
+		} else {
+			curTS, curVer := s.activeSchemaLocked(streamTable, streamBareTable)
+			if !streamSchemaBound {
+				streamSchemaBound = true
+				streamSchemaVersion = curVer
+			} else if curTS != nil && curVer > streamSchemaVersion {
+				respUpdatedSchema = proto.CloneOf(curTS)
+				streamSchemaVersion = curVer
+			}
+			if queued := s.popQueuedUpdatedSchemaLocked(streamTable, streamBareTable); queued != nil {
+				respUpdatedSchema = queued
+			}
 		}
 		s.mu.Unlock()
 		if saturatedCB != nil {
@@ -3233,6 +3364,7 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 			Response: &storagepb.AppendRowsResponse_AppendResult_{
 				AppendResult: &storagepb.AppendRowsResponse_AppendResult{},
 			},
+			UpdatedSchema: respUpdatedSchema,
 		}
 		if err := srv.Send(resp); err != nil {
 			s.mu.Lock()
@@ -3248,6 +3380,18 @@ func (s *Server) AppendRows(srv storagepb.BigQueryWrite_AppendRowsServer) error 
 			}
 			s.mu.Unlock()
 			return nil
+		}
+		if respUpdatedSchema != nil {
+			counterKey := streamTable
+			if counterKey == "" {
+				counterKey = streamBareTable
+			}
+			s.mu.Lock()
+			if s.updatedSchemaSentByTable == nil {
+				s.updatedSchemaSentByTable = make(map[string]int64)
+			}
+			s.updatedSchemaSentByTable[counterKey]++
+			s.mu.Unlock()
 		}
 	}
 }
