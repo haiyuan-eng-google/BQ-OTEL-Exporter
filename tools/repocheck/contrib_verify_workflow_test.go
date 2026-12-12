@@ -4,7 +4,9 @@
 package repocheck // import "github.com/GoogleCloudPlatform/BQ-OTEL-Exporter/tools/repocheck"
 
 import (
+	"bytes"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,8 +84,12 @@ type contribVerifyStep struct {
 }
 
 var (
-	fullSHAPinRE   = regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
-	weeklyCronRE   = regexp.MustCompile(`^[0-9]{1,2}\s+[0-9]{1,2}\s+\*\s+\*\s+[0-6]$`)
+	fullSHAPinRE = regexp.MustCompile(`^[^@\s]+@[0-9a-f]{40}$`)
+	// weeklyCronRE matches one weekly schedule: minute 0-59, hour 0-23, every
+	// day of the month and every month, and a single day of the week 0-6.
+	weeklyCronRE = regexp.MustCompile(`^[0-5]?[0-9]\s+(?:[01]?[0-9]|2[0-3])\s+\*\s+\*\s+[0-6]$`)
+	// workflowExprRE captures the body of each ${{ ... }} expression.
+	workflowExprRE = regexp.MustCompile(`\$\{\{(.*?)\}\}`)
 	requiredPRPath = []string{
 		"go.mod",
 		"go.sum",
@@ -95,7 +101,76 @@ var (
 		"scripts/verify_contrib_gates.sh",
 		".github/workflows/contrib-verify.yml",
 	}
+
+	// contribVerifyResolveMainScript lists the exact commands of the
+	// floating-main resolve-main step. Comments and blank lines are ignored, so
+	// a strict pattern left in a comment cannot stand in for a loosened live
+	// check, and an extra command (an early exit, another git call) fails.
+	contribVerifyResolveMainScript = []string{
+		`set -euo pipefail`,
+		`refs="$(git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main)"`,
+		`sha="$(awk '$2 == "refs/heads/main" { print $1 }' <<<"${refs}")"`,
+		`if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then`,
+		`printf 'ERROR: failed to resolve a single 40-char opentelemetry-collector-contrib refs/heads/main SHA (got %q)\n' "${sha}" >&2`,
+		`exit 1`,
+		`fi`,
+		`printf 'contrib_sha=%s\n' "${sha}" >> "${GITHUB_OUTPUT}"`,
+	}
+
+	// contribVerifyDriftReportScript lists the exact commands of the
+	// floating-main report-drift step, compared the same way.
+	contribVerifyDriftReportScript = []string{
+		`set -euo pipefail`,
+		`if [[ "${CONTRIB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then`,
+		`msg="The floating-main sweep failed against opentelemetry-collector-contrib main ${CONTRIB_SHA}."`,
+		`else`,
+		`msg="opentelemetry-collector-contrib main was not resolved, so the staged contrib gates did not run."`,
+		`fi`,
+		`msg="${msg} This job is continue-on-error, so its failure does not fail the workflow run; see this job's log and any contrib-verify-floating-main-logs artifact."`,
+		`printf '::warning title=Floating contrib main drift::%s\n' "${msg}"`,
+		`printf '### Floating contrib main drift\n\n%s\n' "${msg}" >> "${GITHUB_STEP_SUMMARY}"`,
+	}
 )
+
+// shellStatements returns the trimmed lines of a run script, skipping blank
+// lines and full-line comments.
+func shellStatements(script string) []string {
+	var out []string
+	for _, line := range strings.Split(script, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// diffShellStatements describes the first difference between got and want, or
+// returns "" when they are equal.
+func diffShellStatements(got, want []string) string {
+	for i := range min(len(got), len(want)) {
+		if got[i] != want[i] {
+			return fmt.Sprintf("statement %d is %q, want %q", i+1, got[i], want[i])
+		}
+	}
+	switch {
+	case len(got) > len(want):
+		return fmt.Sprintf("has extra statement %d %q", len(want)+1, got[len(want)])
+	case len(got) < len(want):
+		return fmt.Sprintf("is missing statement %d %q", len(got)+1, want[len(got)])
+	}
+	return ""
+}
+
+// workflowExpressions returns the trimmed body of every ${{ ... }} expression
+// in s.
+func workflowExpressions(s string) []string {
+	var out []string
+	for _, m := range workflowExprRE.FindAllStringSubmatch(s, -1) {
+		out = append(out, strings.TrimSpace(m[1]))
+	}
+	return out
+}
 
 func validateContribVerifyWorkflow(raw []byte) error {
 	var wf contribVerifyWorkflow
@@ -112,7 +187,9 @@ func validateContribVerifyWorkflow(raw []byte) error {
 		}
 	}
 
-	// Validate pull_request path filters.
+	// Validate pull_request path filters. Decode strictly: any key besides
+	// paths (branches, paths-ignore, types, ...) can stop the PR gate from
+	// running, so it must fail validation rather than be ignored.
 	prBytes, err := yaml.Marshal(wf.On["pull_request"])
 	if err != nil {
 		return fmt.Errorf("marshal pull_request trigger: %w", err)
@@ -120,11 +197,18 @@ func validateContribVerifyWorkflow(raw []byte) error {
 	var prTrig struct {
 		Paths []string `yaml:"paths"`
 	}
-	if err := yaml.Unmarshal(prBytes, &prTrig); err != nil {
-		return fmt.Errorf("unmarshal pull_request trigger: %w", err)
+	prDec := yaml.NewDecoder(bytes.NewReader(prBytes))
+	prDec.KnownFields(true)
+	if err := prDec.Decode(&prTrig); err != nil {
+		return fmt.Errorf("pull_request trigger must set only paths: %w", err)
 	}
 	if len(prTrig.Paths) == 0 {
 		return fmt.Errorf("pull_request trigger must define path filters")
+	}
+	for _, p := range prTrig.Paths {
+		if strings.HasPrefix(strings.TrimSpace(p), "!") {
+			return fmt.Errorf("pull_request.paths entry %q is negated; '!' entries can exclude the gate's inputs, want only positive filters", p)
+		}
 	}
 	for _, reqPath := range requiredPRPath {
 		if !slices.Contains(prTrig.Paths, reqPath) {
@@ -180,6 +264,15 @@ func validateContribVerifyWorkflow(raw []byte) error {
 	if strings.TrimSpace(wf.Concurrency.Group) == "" {
 		return fmt.Errorf("workflow concurrency.group must be set")
 	}
+	// Each of these must be a whole ${{ }} expression of its own, so runs of
+	// different events or refs never share a group (and a PR push can never
+	// cancel a scheduled, dispatched, or other PR's run).
+	groupExprs := workflowExpressions(wf.Concurrency.Group)
+	for _, want := range []string{"github.event_name", "github.ref"} {
+		if !slices.Contains(groupExprs, want) {
+			return fmt.Errorf("workflow concurrency.group = %q, want it to include ${{ %s }}", wf.Concurrency.Group, want)
+		}
+	}
 	if got := strings.TrimSpace(wf.Concurrency.CancelInProgress); got != "${{ github.event_name == 'pull_request' }}" {
 		return fmt.Errorf("workflow concurrency.cancel-in-progress = %q, want PR-only cancel expression", got)
 	}
@@ -197,6 +290,7 @@ func validateContribVerifyWorkflow(raw []byte) error {
 		wantIf              string
 		wantContinueOnError bool
 		expectResolveMain   bool
+		expectDriftReport   bool
 		wantContribSHAExpr  string
 		wantLibraryVerExpr  string
 		wantUseLocalExpr    string
@@ -225,6 +319,7 @@ func validateContribVerifyWorkflow(raw []byte) error {
 			wantIf:              "github.event_name == 'schedule'",
 			wantContinueOnError: true,
 			expectResolveMain:   true,
+			expectDriftReport:   true,
 			wantContribSHAExpr:  "${{ steps.resolve-main.outputs.contrib_sha }}",
 			wantLibraryVerExpr:  contribcheck.LibraryVersion,
 			wantUseLocalExpr:    "true",
@@ -234,6 +329,7 @@ func validateContribVerifyWorkflow(raw []byte) error {
 			},
 		},
 	}
+	wantDriftReportEnv := map[string]string{"CONTRIB_SHA": "${{ steps.resolve-main.outputs.contrib_sha }}"}
 
 	if len(wf.Jobs) != len(expectedJobs) {
 		return fmt.Errorf("workflow defines %d jobs, want %d", len(wf.Jobs), len(expectedJobs))
@@ -275,7 +371,7 @@ func validateContribVerifyWorkflow(raw []byte) error {
 			return fmt.Errorf("job %q defaults.run.working-directory = %q, want empty", jobID, jobWD)
 		}
 
-		checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx := -1, -1, -1, -1, -1
+		checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx, reportIdx := -1, -1, -1, -1, -1, -1
 		var verifyLogDir, uploadPath string
 		for i, step := range job.Steps {
 			if strings.Contains(step.Run, "${{") {
@@ -338,12 +434,26 @@ func validateContribVerifyWorkflow(raw []byte) error {
 				if strings.TrimSpace(step.If) != "" {
 					return fmt.Errorf("job %q resolve-main step sets conditional if %q", jobID, step.If)
 				}
-				if !strings.Contains(step.Run, "git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main") ||
-					!strings.Contains(step.Run, "^[0-9a-f]{40}$") ||
-					!strings.Contains(step.Run, "GITHUB_OUTPUT") {
-					return fmt.Errorf("job %q resolve-main step must resolve and validate 40-char contrib main SHA into GITHUB_OUTPUT", jobID)
+				// Env such as PATH or GIT_* could swap the git binary, remote,
+				// or config that ls-remote uses.
+				if len(step.Env) != 0 {
+					return fmt.Errorf("job %q resolve-main step sets env %v, want none", jobID, step.Env)
+				}
+				if diff := diffShellStatements(shellStatements(step.Run), contribVerifyResolveMainScript); diff != "" {
+					return fmt.Errorf("job %q resolve-main step script %s (comments and blank lines are ignored)", jobID, diff)
 				}
 				resolveIdx = i
+			case spec.expectDriftReport && step.ID == "report-drift":
+				if ifCond := strings.TrimSpace(step.If); ifCond != "failure()" && ifCond != "${{ failure() }}" {
+					return fmt.Errorf("job %q report-drift step if = %q, want failure()", jobID, ifCond)
+				}
+				if !maps.Equal(step.Env, wantDriftReportEnv) {
+					return fmt.Errorf("job %q report-drift step env = %v, want strictly %v", jobID, step.Env, wantDriftReportEnv)
+				}
+				if diff := diffShellStatements(shellStatements(step.Run), contribVerifyDriftReportScript); diff != "" {
+					return fmt.Errorf("job %q report-drift step script %s (comments and blank lines are ignored)", jobID, diff)
+				}
+				reportIdx = i
 			case strings.Contains(step.Run, "scripts/verify_contrib_gates.sh"):
 				if strings.TrimSpace(step.Run) != "./scripts/verify_contrib_gates.sh" {
 					return fmt.Errorf("job %q verify step run = %q, want exact \"./scripts/verify_contrib_gates.sh\"", jobID, step.Run)
@@ -391,25 +501,28 @@ func validateContribVerifyWorkflow(raw []byte) error {
 		if uploadIdx < 0 {
 			return fmt.Errorf("job %q missing actions/upload-artifact step", jobID)
 		}
+		order := []int{checkoutIdx, setupGoIdx}
 		if spec.expectResolveMain {
 			if resolveIdx < 0 {
 				return fmt.Errorf("job %q missing resolve-main step", jobID)
 			}
-			if checkoutIdx >= setupGoIdx || setupGoIdx >= resolveIdx || resolveIdx >= scriptIdx || scriptIdx >= uploadIdx {
-				return fmt.Errorf("job %q step order checkout=%d setup-go=%d resolve=%d verify=%d upload=%d, want strictly increasing",
-					jobID, checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx)
+			order = append(order, resolveIdx)
+		}
+		order = append(order, scriptIdx, uploadIdx)
+		if spec.expectDriftReport {
+			if reportIdx < 0 {
+				return fmt.Errorf("job %q missing report-drift step", jobID)
 			}
-			if len(job.Steps) != 5 {
-				return fmt.Errorf("job %q has %d steps, want 5", jobID, len(job.Steps))
+			order = append(order, reportIdx)
+		}
+		for k := 1; k < len(order); k++ {
+			if order[k-1] >= order[k] {
+				return fmt.Errorf("job %q step order checkout=%d setup-go=%d resolve-main=%d verify=%d upload=%d report-drift=%d, want strictly increasing",
+					jobID, checkoutIdx, setupGoIdx, resolveIdx, scriptIdx, uploadIdx, reportIdx)
 			}
-		} else {
-			if checkoutIdx >= setupGoIdx || setupGoIdx >= scriptIdx || scriptIdx >= uploadIdx {
-				return fmt.Errorf("job %q step order checkout=%d setup-go=%d verify=%d upload=%d, want strictly increasing",
-					jobID, checkoutIdx, setupGoIdx, scriptIdx, uploadIdx)
-			}
-			if len(job.Steps) != 4 {
-				return fmt.Errorf("job %q has %d steps, want 4", jobID, len(job.Steps))
-			}
+		}
+		if len(job.Steps) != len(order) {
+			return fmt.Errorf("job %q has %d steps, want %d", jobID, len(job.Steps), len(order))
 		}
 		if verifyLogDir != "" && uploadPath != "" && verifyLogDir != uploadPath {
 			return fmt.Errorf("job %q upload-artifact path = %q, want match with verify step LOG_DIR %q", jobID, uploadPath, verifyLogDir)
@@ -422,74 +535,240 @@ func validateContribVerifyWorkflow(raw []byte) error {
 func TestContribVerifyWorkflowContract(t *testing.T) {
 	raw := []byte(testsupport.ReadRepoText(t, contribVerifyWorkflowPath))
 	require.NoError(t, validateContribVerifyWorkflow(raw))
+}
 
-	if _, lookErr := exec.LookPath("bash"); lookErr == nil {
-		var wf contribVerifyWorkflow
-		require.NoError(t, yaml.Unmarshal(raw, &wf))
-		var resolveRun string
-		for _, step := range wf.Jobs["verify-contrib-floating-main"].Steps {
-			if step.ID == "resolve-main" {
-				resolveRun = step.Run
-				p := filepath.Join(t.TempDir(), "resolve-main.sh")
-				require.NoError(t, os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+step.Run+"\n"), 0o600))
-				require.NoError(t, checkBashSyntax(p))
-			}
+// contribVerifyStepRun returns the run script of the step with the given id in
+// the given job of the checked-in workflow, after checking its bash syntax.
+func contribVerifyStepRun(t *testing.T, jobID, stepID string) string {
+	t.Helper()
+	var wf contribVerifyWorkflow
+	require.NoError(t, yaml.Unmarshal([]byte(testsupport.ReadRepoText(t, contribVerifyWorkflowPath)), &wf))
+	for _, step := range wf.Jobs[jobID].Steps {
+		if step.ID != stepID {
+			continue
 		}
-		require.NotEmpty(t, resolveRun, "resolve-main step script must be non-empty")
+		require.NotEmpty(t, strings.TrimSpace(step.Run), "job %q step %q must have a run script", jobID, stepID)
+		p := filepath.Join(t.TempDir(), stepID+".sh")
+		require.NoError(t, os.WriteFile(p, []byte("#!/usr/bin/env bash\n"+step.Run+"\n"), 0o600))
+		require.NoError(t, checkBashSyntax(p))
+		return step.Run
+	}
+	require.FailNowf(t, "step not found", "job %q has no step with id %q", jobID, stepID)
+	return ""
+}
 
-		if runtime.GOOS != "windows" {
-			const goodSHA = "0123456789abcdef0123456789abcdef01234567"
-			for _, tc := range []struct {
-				name       string
-				lsOut      string
-				wantErr    bool
-				wantOutput string
-			}{
-				{
-					name:       "valid 40-char SHA",
-					lsOut:      goodSHA + "\trefs/heads/main\n",
-					wantOutput: "contrib_sha=" + goodSHA + "\n",
-				},
-				{
-					name:    "empty ls-remote output fails closed",
-					lsOut:   "",
-					wantErr: true,
-				},
-				{
-					name:    "non-hex injection output fails closed",
-					lsOut:   "--upload-pack=evil\trefs/heads/main\n",
-					wantErr: true,
-				},
-			} {
-				t.Run("resolve-main/"+tc.name, func(t *testing.T) {
-					binDir := t.TempDir()
-					outFile := filepath.Join(t.TempDir(), "github_output.txt")
-					require.NoError(t, os.WriteFile(outFile, nil, 0o600))
-					shim := filepath.Join(binDir, "git")
-					shimBody := "#!/bin/sh\nprintf '%s' \"$FAKE_LS_REMOTE_OUT\"\n"
-					require.NoError(t, os.WriteFile(shim, []byte(shimBody), 0o700))
+func TestContribVerifyWorkflowResolveMainScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell shim test")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	resolveRun := contribVerifyStepRun(t, "verify-contrib-floating-main", "resolve-main")
 
-					cmd := exec.Command("bash", "--noprofile", "--norc", "-c", resolveRun)
-					cmd.Env = append(os.Environ(),
-						"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
-						"GITHUB_OUTPUT="+outFile,
-						"FAKE_LS_REMOTE_OUT="+tc.lsOut,
-					)
-					out, err := cmd.CombinedOutput()
-					if tc.wantErr {
-						require.Error(t, err, "expected failure, got output: %s", string(out))
-						rawOut, readErr := os.ReadFile(outFile)
-						require.NoError(t, readErr)
-						assert.Empty(t, string(rawOut))
-						return
-					}
-					require.NoErrorf(t, err, "resolve-main failed: %s", string(out))
-					rawOut, readErr := os.ReadFile(outFile)
-					require.NoError(t, readErr)
-					assert.Equal(t, tc.wantOutput, string(rawOut))
-				})
+	const (
+		mainSHA  = "0123456789abcdef0123456789abcdef01234567"
+		otherSHA = "fedcba9876543210fedcba9876543210fedcba98"
+	)
+	// The git shim logs its argument count and then each argument on its own
+	// line, so exactly one ls-remote call for contrib refs/heads/main logs
+	// wantGitLog; another remote, ref, flag, or call does not.
+	gitShim := "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" >> \"$FAKE_GIT_LOG\"\nprintf '%s' \"$FAKE_LS_REMOTE_OUT\"\nexit \"$FAKE_GIT_EXIT\"\n"
+	wantGitLog := "4\nls-remote\n--heads\nhttps://github.com/open-telemetry/opentelemetry-collector-contrib.git\nrefs/heads/main\n"
+
+	for _, tc := range []struct {
+		name     string
+		lsOut    string
+		gitExit  int
+		wantCode int    // exit status the step must return
+		wantSHA  string // SHA written to GITHUB_OUTPUT when wantCode is 0
+	}{
+		{
+			name:    "exact main ref",
+			lsOut:   mainSHA + "\trefs/heads/main\n",
+			wantSHA: mainSHA,
+		},
+		{
+			name:    "suffix-matched branch listed before main is ignored",
+			lsOut:   otherSHA + "\trefs/heads/feature/refs/heads/main\n" + mainSHA + "\trefs/heads/main\n",
+			wantSHA: mainSHA,
+		},
+		{
+			name:     "only a suffix-matched branch fails closed",
+			lsOut:    otherSHA + "\trefs/heads/feature/refs/heads/main\n",
+			wantCode: 1,
+		},
+		{
+			name:     "two exact main refs fail closed",
+			lsOut:    mainSHA + "\trefs/heads/main\n" + otherSHA + "\trefs/heads/main\n",
+			wantCode: 1,
+		},
+		{
+			name:     "empty ls-remote output fails closed",
+			wantCode: 1,
+		},
+		{
+			name:     "non-hex injection output fails closed",
+			lsOut:    "--upload-pack=evil\trefs/heads/main\n",
+			wantCode: 1,
+		},
+		{
+			name:     "7-char short SHA fails closed",
+			lsOut:    mainSHA[:7] + "\trefs/heads/main\n",
+			wantCode: 1,
+		},
+		{
+			name:     "39-char short SHA fails closed",
+			lsOut:    mainSHA[:39] + "\trefs/heads/main\n",
+			wantCode: 1,
+		},
+		{
+			name:     "41-char SHA fails closed",
+			lsOut:    mainSHA + "0\trefs/heads/main\n",
+			wantCode: 1,
+		},
+		{
+			// The step must stop on git's own exit status, before the SHA
+			// check that this output would pass.
+			name:     "git exits non-zero after printing a valid SHA",
+			lsOut:    mainSHA + "\trefs/heads/main\n",
+			gitExit:  7,
+			wantCode: 7,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(binDir, "git"), []byte(gitShim), 0o700))
+			gitLog := filepath.Join(t.TempDir(), "git.log")
+			outFile := filepath.Join(t.TempDir(), "github_output.txt")
+			require.NoError(t, os.WriteFile(outFile, nil, 0o600))
+
+			cmd := exec.Command("bash", "--noprofile", "--norc", "-c", resolveRun)
+			cmd.Env = append(os.Environ(),
+				"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"GITHUB_OUTPUT="+outFile,
+				"FAKE_GIT_LOG="+gitLog,
+				"FAKE_LS_REMOTE_OUT="+tc.lsOut,
+				fmt.Sprintf("FAKE_GIT_EXIT=%d", tc.gitExit),
+			)
+			out, err := cmd.CombinedOutput()
+
+			logBytes, readErr := os.ReadFile(gitLog)
+			require.NoErrorf(t, readErr, "git shim was never called; output: %s", out)
+			assert.Equal(t, wantGitLog, string(logBytes), "resolve-main must call git once, as ls-remote --heads for contrib refs/heads/main")
+			rawOut, readErr := os.ReadFile(outFile)
+			require.NoError(t, readErr)
+
+			if tc.wantCode != 0 {
+				var exitErr *exec.ExitError
+				require.ErrorAsf(t, err, &exitErr, "resolve-main must fail; output: %s", out)
+				assert.Equal(t, tc.wantCode, exitErr.ExitCode(), "output: %s", out)
+				assert.Empty(t, string(rawOut), "a failed resolve must not write GITHUB_OUTPUT")
+				return
 			}
-		}
+			require.NoErrorf(t, err, "resolve-main failed: %s", out)
+			assert.Equal(t, "contrib_sha="+tc.wantSHA+"\n", string(rawOut))
+		})
+	}
+}
+
+func TestContribVerifyWorkflowDriftReportScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	reportRun := contribVerifyStepRun(t, "verify-contrib-floating-main", "report-drift")
+
+	const (
+		sha           = "0123456789abcdef0123456789abcdef01234567"
+		warningPrefix = "::warning title=Floating contrib main drift::"
+		summaryHeader = "### Floating contrib main drift\n\n"
+	)
+	for _, tc := range []struct {
+		name       string
+		contribSHA string
+		want       string
+	}{
+		{
+			name:       "resolved SHA is named",
+			contribSHA: sha,
+			want:       "failed against opentelemetry-collector-contrib main " + sha + ".",
+		},
+		{
+			name:       "missing SHA is reported as unresolved",
+			contribSHA: "",
+			want:       "main was not resolved",
+		},
+		{
+			// A value that fails validation never reaches the workflow
+			// command, where its newline would start a second command.
+			name:       "unvalidated SHA is reported as unresolved",
+			contribSHA: sha + "\n::add-mask::" + sha,
+			want:       "main was not resolved",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			summaryFile := filepath.Join(dir, "step_summary.md")
+			env := append(os.Environ(), "GITHUB_STEP_SUMMARY="+summaryFile, "CONTRIB_SHA="+tc.contribSHA)
+			// Writing any of these would change the outputs, environment, or
+			// PATH of later steps, so the step must leave them empty.
+			untouched := map[string]string{}
+			for _, name := range []string{"GITHUB_OUTPUT", "GITHUB_ENV", "GITHUB_PATH"} {
+				p := filepath.Join(dir, strings.ToLower(name)+".txt")
+				require.NoError(t, os.WriteFile(p, nil, 0o600))
+				untouched[name] = p
+				env = append(env, name+"="+p)
+			}
+
+			cmd := exec.Command("bash", "--noprofile", "--norc", "-c", reportRun)
+			cmd.Env = env
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.Output()
+			require.NoErrorf(t, err, "report-drift failed: %s", stderr.String())
+			assert.Empty(t, stderr.String())
+
+			// Exactly one line, the warning, so nothing else on stdout can be
+			// read as a workflow command.
+			require.Equal(t, 1, strings.Count(string(stdout), "\n"), "stdout: %q", stdout)
+			warning := strings.TrimSuffix(string(stdout), "\n")
+			require.True(t, strings.HasPrefix(warning, warningPrefix), "stdout: %q", stdout)
+			msg := strings.TrimPrefix(warning, warningPrefix)
+			assert.Contains(t, msg, tc.want)
+			assert.Contains(t, msg, "continue-on-error, so its failure does not fail the workflow run")
+			assert.NotContains(t, msg, "::")
+
+			summary, readErr := os.ReadFile(summaryFile)
+			require.NoError(t, readErr)
+			assert.Equal(t, summaryHeader+msg+"\n", string(summary))
+
+			for name, p := range untouched {
+				b, readErr := os.ReadFile(p)
+				require.NoError(t, readErr)
+				assert.Emptyf(t, string(b), "report-drift must not write %s", name)
+			}
+		})
+	}
+}
+
+func TestContribVerifyWorkflowWeeklyCronRE(t *testing.T) {
+	for _, cron := range []string{"17 7 * * 1", "0 0 * * 0", "59 23 * * 6", "07 07 * * 3"} {
+		assert.Truef(t, weeklyCronRE.MatchString(cron), "weeklyCronRE must accept %q", cron)
+	}
+	for _, cron := range []string{
+		"99 99 * * 1",  // minute and hour out of range
+		"60 7 * * 1",   // minute above 59
+		"17 24 * * 1",  // hour above 23
+		"100 7 * * 1",  // three-digit minute
+		"17 7 * * 7",   // day of week above 6
+		"17 7 * * *",   // daily
+		"17 7 1 * 1",   // fixed day of month
+		"17 7 * * 1,4", // more than one day of week
+	} {
+		assert.Falsef(t, weeklyCronRE.MatchString(cron), "weeklyCronRE must reject %q", cron)
 	}
 }
 
@@ -595,14 +874,15 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 		{
 			name: "PR job unpins CONTRIB_SHA to main",
 			mutate: func(s string) string {
-				return strings.Replace(s, "          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'\n", "          CONTRIB_SHA: 'main'\n", 1)
+				return strings.Replace(s, "          CONTRIB_SHA: '"+contribcheck.PinnedCommit+"'\n", "          CONTRIB_SHA: 'main'\n", 1)
 			},
 			wantErr: "verify step env CONTRIB_SHA",
 		},
 		{
 			name: "PR job disables USE_LOCAL_CHECKOUT",
 			mutate: func(s string) string {
-				return strings.Replace(s, "          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'\n          LIBRARY_VERSION: 'v0.2.0'\n          USE_LOCAL_CHECKOUT: 'true'\n", "          CONTRIB_SHA: 'e70e729ba001613ee170c5afb025d51546416b20'\n          LIBRARY_VERSION: 'v0.2.0'\n          USE_LOCAL_CHECKOUT: 'false'\n", 1)
+				pinned := "          CONTRIB_SHA: '" + contribcheck.PinnedCommit + "'\n          LIBRARY_VERSION: '" + contribcheck.LibraryVersion + "'\n"
+				return strings.Replace(s, pinned+"          USE_LOCAL_CHECKOUT: 'true'\n", pinned+"          USE_LOCAL_CHECKOUT: 'false'\n", 1)
 			},
 			wantErr: "verify step env USE_LOCAL_CHECKOUT",
 		},
@@ -730,7 +1010,193 @@ func TestContribVerifyWorkflowNegativeProbes(t *testing.T) {
 			mutate: func(s string) string {
 				return strings.Replace(s, "^[0-9a-f]{40}$", "^[0-9a-f]+$", 1)
 			},
-			wantErr: "resolve-main step must resolve and validate 40-char contrib main SHA",
+			wantErr: "resolve-main step script statement 4 is",
+		},
+		{
+			name: "resolve-main loosens the live regex but keeps the strict one in a comment",
+			mutate: func(s string) string {
+				return strings.Replace(s,
+					"          if [[ ! \"${sha}\" =~ ^[0-9a-f]{40}$ ]]; then\n",
+					"          # if [[ ! \"${sha}\" =~ ^[0-9a-f]{40}$ ]]; then\n          if [[ ! \"${sha}\" =~ ^[0-9a-f]+$ ]]; then\n", 1)
+			},
+			wantErr: "resolve-main step script statement 4 is",
+		},
+		{
+			name: "resolve-main ls-remote targets a fork, original kept in a comment",
+			mutate: func(s string) string {
+				const indent = "          "
+				live := "refs=\"$(git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main)\"\n"
+				fork := strings.Replace(live, "github.com/open-telemetry/", "github.com/someone/", 1)
+				return strings.Replace(s, indent+live, indent+"# "+live+indent+fork, 1)
+			},
+			wantErr: "resolve-main step script statement 2 is",
+		},
+		{
+			name: "resolve-main ls-remote targets another ref",
+			mutate: func(s string) string {
+				return strings.Replace(s, "opentelemetry-collector-contrib.git refs/heads/main)\"", "opentelemetry-collector-contrib.git refs/heads/release)\"", 1)
+			},
+			wantErr: "resolve-main step script statement 2 is",
+		},
+		{
+			name: "resolve-main takes the first ls-remote line instead of the exact main ref",
+			mutate: func(s string) string {
+				return strings.Replace(s, "awk '$2 == \"refs/heads/main\" { print $1 }'", "awk 'NR==1 {print $1}'", 1)
+			},
+			wantErr: "resolve-main step script statement 3 is",
+		},
+		{
+			name: "resolve-main exits early before writing GITHUB_OUTPUT",
+			mutate: func(s string) string {
+				return strings.Replace(s, "        run: |\n          set -euo pipefail\n", "        run: |\n          set -euo pipefail\n          exit 0\n", 1)
+			},
+			wantErr: "resolve-main step script statement 2 is \"exit 0\"",
+		},
+		{
+			name: "resolve-main appends an extra command",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          printf 'contrib_sha=%s\\n' \"${sha}\" >> \"${GITHUB_OUTPUT}\"\n", "          printf 'contrib_sha=%s\\n' \"${sha}\" >> \"${GITHUB_OUTPUT}\"\n          echo done\n", 1)
+			},
+			wantErr: "resolve-main step script has extra statement 9 \"echo done\"",
+		},
+		{
+			name: "resolve-main drops the GITHUB_OUTPUT write",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          printf 'contrib_sha=%s\\n' \"${sha}\" >> \"${GITHUB_OUTPUT}\"\n", "", 1)
+			},
+			wantErr: "resolve-main step script is missing statement 8",
+		},
+		{
+			name: "resolve-main step sets env",
+			mutate: func(s string) string {
+				return strings.Replace(s, "        id: resolve-main\n", "        id: resolve-main\n        env:\n          PATH: ./fake-bin:/usr/bin\n", 1)
+			},
+			wantErr: "resolve-main step sets env",
+		},
+		{
+			name: "resolve-main step gets a conditional if",
+			mutate: func(s string) string {
+				return strings.Replace(s, "        id: resolve-main\n", "        id: resolve-main\n        if: false\n", 1)
+			},
+			wantErr: "resolve-main step sets conditional if",
+		},
+		{
+			name: "report-drift step removed",
+			mutate: func(s string) string {
+				start := strings.Index(s, "\n      - name: Report floating main drift\n")
+				if start < 0 {
+					return s
+				}
+				return s[:start+1]
+			},
+			wantErr: "missing report-drift step",
+		},
+		{
+			name: "report-drift step runs on every outcome",
+			mutate: func(s string) string {
+				return strings.Replace(s, "        id: report-drift\n        if: failure()\n", "        id: report-drift\n        if: always()\n", 1)
+			},
+			wantErr: "report-drift step if",
+		},
+		{
+			name: "report-drift step gets extra env",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          CONTRIB_SHA: ${{ steps.resolve-main.outputs.contrib_sha }}\n        run: |\n", "          CONTRIB_SHA: ${{ steps.resolve-main.outputs.contrib_sha }}\n          BASH_ENV: ./scripts/noop.sh\n        run: |\n", 1)
+			},
+			wantErr: "report-drift step env",
+		},
+		{
+			name: "report-drift step writes GITHUB_ENV",
+			mutate: func(s string) string {
+				return strings.Replace(s, "          printf '### Floating contrib main drift", "          echo 'LOG_DIR=/tmp' >> \"${GITHUB_ENV}\"\n          printf '### Floating contrib main drift", 1)
+			},
+			wantErr: "report-drift step script statement 9 is",
+		},
+		{
+			name: "report-drift step moved before the upload step",
+			mutate: func(s string) string {
+				start := strings.Index(s, "\n      - name: Report floating main drift\n")
+				uploadAt := strings.LastIndex(s, "\n      - name: Upload per-gate logs and summary\n")
+				if start < 0 || uploadAt < 0 || uploadAt > start {
+					return s
+				}
+				report := s[start+1:]
+				if !strings.HasSuffix(report, "\n") {
+					report += "\n"
+				}
+				return s[:uploadAt+1] + report + "\n" + s[uploadAt+1:start+1]
+			},
+			wantErr: "step order",
+		},
+		{
+			name: "pull_request adds a branches filter",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    paths:\n      - 'go.mod'\n", "    branches: [does-not-exist]\n    paths:\n      - 'go.mod'\n", 1)
+			},
+			wantErr: "field branches not found",
+		},
+		{
+			name: "pull_request adds paths-ignore",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    paths:\n      - 'go.mod'\n", "    paths-ignore: ['**']\n    paths:\n      - 'go.mod'\n", 1)
+			},
+			wantErr: "field paths-ignore not found",
+		},
+		{
+			name: "pull_request narrows types",
+			mutate: func(s string) string {
+				return strings.Replace(s, "    paths:\n      - 'go.mod'\n", "    types: [closed]\n    paths:\n      - 'go.mod'\n", 1)
+			},
+			wantErr: "field types not found",
+		},
+		{
+			name: "pull_request paths end with a negated catch-all",
+			mutate: func(s string) string {
+				return strings.Replace(s, "      - '.github/workflows/contrib-verify.yml'\n", "      - '.github/workflows/contrib-verify.yml'\n      - '!**'\n", 1)
+			},
+			wantErr: "pull_request.paths entry \"!**\" is negated",
+		},
+		{
+			name: "concurrency group is a constant",
+			mutate: func(s string) string {
+				return strings.Replace(s, "  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}\n", "  group: contrib-verify\n", 1)
+			},
+			wantErr: "want it to include ${{ github.event_name }}",
+		},
+		{
+			name: "concurrency group drops github.event_name",
+			mutate: func(s string) string {
+				return strings.Replace(s, "  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}\n", "  group: ${{ github.workflow }}-${{ github.ref }}\n", 1)
+			},
+			wantErr: "want it to include ${{ github.event_name }}",
+		},
+		{
+			name: "concurrency group drops github.ref",
+			mutate: func(s string) string {
+				return strings.Replace(s, "  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}\n", "  group: ${{ github.workflow }}-${{ github.event_name }}\n", 1)
+			},
+			wantErr: "want it to include ${{ github.ref }}",
+		},
+		{
+			name: "concurrency group swaps github.ref for the lookalike github.ref_type",
+			mutate: func(s string) string {
+				return strings.Replace(s, "-${{ github.ref }}\n", "-${{ github.ref_type }}\n", 1)
+			},
+			wantErr: "want it to include ${{ github.ref }}",
+		},
+		{
+			name: "concurrency group names the contexts only as literal text",
+			mutate: func(s string) string {
+				return strings.Replace(s, "  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}\n", "  group: contrib-verify-github.event_name-github.ref\n", 1)
+			},
+			wantErr: "want it to include ${{ github.event_name }}",
+		},
+		{
+			name: "schedule cron with out-of-range minute and hour",
+			mutate: func(s string) string {
+				return strings.Replace(s, "- cron: '17 7 * * 1'", "- cron: '99 99 * * 1'", 1)
+			},
+			wantErr: "want single weekly cron expression",
 		},
 		{
 			name: "artifact upload missing always()",

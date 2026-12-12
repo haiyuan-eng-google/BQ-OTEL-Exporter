@@ -5,6 +5,16 @@ name: Contrib Gate Verification
 
 on:
   pull_request:
+    # Branch protection caveat: when this paths filter skips the workflow on a
+    # pull request, its checks are never reported and stay "Pending". If
+    # "Verify staged contrib PR 1-3 gates (pinned)" were a required status
+    # check, no PR that touches none of these paths could merge. Keep that job
+    # out of the required checks while the filter exists, or drop the filter
+    # before requiring it.
+    #
+    # tools/repocheck/contrib_verify_workflow_test.go requires every path below
+    # and rejects any other pull_request key (branches, paths-ignore, types) and
+    # any negated '!' entry, since each of them can quietly narrow the PR gate.
     paths:
       - 'go.mod'
       - 'go.sum'
@@ -120,6 +130,9 @@ jobs:
 
   verify-contrib-floating-main:
     name: Verify staged contrib PR 1-3 gates (floating main, non-blocking)
+    # Upstream drift must not fail the workflow run, so this job is
+    # continue-on-error and its report-drift step surfaces any failure as a run
+    # annotation and a job summary entry instead.
     if: github.event_name == 'schedule'
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -143,9 +156,15 @@ jobs:
         id: resolve-main
         run: |
           set -euo pipefail
-          sha="$(git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main | awk 'NR==1 {print $1}')"
+          # Capture the ls-remote output on its own so a git failure stops the
+          # step under set -e, even if git printed a SHA before it failed.
+          refs="$(git ls-remote --heads https://github.com/open-telemetry/opentelemetry-collector-contrib.git refs/heads/main)"
+          # ls-remote matches patterns against the tail of each ref name, so it
+          # also lists branches such as refs/heads/<name>/refs/heads/main, which
+          # can sort first. Keep only the exact refs/heads/main entry.
+          sha="$(awk '$2 == "refs/heads/main" { print $1 }' <<<"${refs}")"
           if [[ ! "${sha}" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "ERROR: failed to resolve 40-char opentelemetry-collector-contrib main SHA (got ${sha:-empty})" >&2
+            printf 'ERROR: failed to resolve a single 40-char opentelemetry-collector-contrib refs/heads/main SHA (got %q)\n' "${sha}" >&2
             exit 1
           fi
           printf 'contrib_sha=%s\n' "${sha}" >> "${GITHUB_OUTPUT}"
@@ -166,3 +185,20 @@ jobs:
           name: contrib-verify-floating-main-logs
           path: ${{ runner.temp }}/contrib-verify-floating-logs
           if-no-files-found: error
+
+      - name: Report floating main drift
+        id: report-drift
+        if: failure()
+        env:
+          CONTRIB_SHA: ${{ steps.resolve-main.outputs.contrib_sha }}
+        run: |
+          set -euo pipefail
+          # Only a validated 40-char SHA reaches the workflow command below.
+          if [[ "${CONTRIB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            msg="The floating-main sweep failed against opentelemetry-collector-contrib main ${CONTRIB_SHA}."
+          else
+            msg="opentelemetry-collector-contrib main was not resolved, so the staged contrib gates did not run."
+          fi
+          msg="${msg} This job is continue-on-error, so its failure does not fail the workflow run; see this job's log and any contrib-verify-floating-main-logs artifact."
+          printf '::warning title=Floating contrib main drift::%s\n' "${msg}"
+          printf '### Floating contrib main drift\n\n%s\n' "${msg}" >> "${GITHUB_STEP_SUMMARY}"
